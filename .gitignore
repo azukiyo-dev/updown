@@ -1,0 +1,20 @@
+# What updown writes: never commit it
+/data/
+/runs/
+.env
+*.db
+*.log
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Rust
+/rust/target/

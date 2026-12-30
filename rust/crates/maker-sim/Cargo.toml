@@ -1,0 +1,17 @@
+[package]
+name = "updown-maker-sim"
+description = "Tries market making strategies on live Up or Down markets without sending orders"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "updown-maker-sim"
+path = "src/main.rs"
+
+[dependencies]
+updown-core.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+tokio.workspace = true

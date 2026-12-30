@@ -1,0 +1,21 @@
+[package]
+name = "updown-maker"
+description = "Market maker for the Up or Down markets, on paper or with real orders"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "updown-maker"
+path = "src/main.rs"
+
+[dependencies]
+updown-core.workspace = true
+updown-exec.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+updown-exec = { workspace = true, features = ["fake"] }

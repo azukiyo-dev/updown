@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "updown"
+version = "0.1.0"
+description = "Watch, record, backtest and trade the Up or Down markets of Polymarket"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+dependencies = ["aiohttp>=3.9", "websockets>=13"]
+
+[project.optional-dependencies]
+real = ["py-clob-client-v2>=1.0.2"]
+dev = ["pytest>=8", "ruff>=0.6"]
+
+[project.scripts]
+updown = "updown.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"updown" = ["demo.db.gz"]
+"updown.web" = ["static/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+ignore = ["B905"]

@@ -1,0 +1,22 @@
+[package]
+name = "updown-exec"
+description = "Sends orders on Up or Down markets: limits, spending, positions, paper and real exchanges"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.89"
+license.workspace = true
+
+[features]
+# A scripted exchange, for tests.
+fake = []
+
+[dependencies]
+updown-core.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+clap.workspace = true
+futures-util.workspace = true
+polymarket_client_sdk_v2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true

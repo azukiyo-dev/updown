@@ -1,0 +1,20 @@
+[package]
+name = "updown-taker"
+description = "A fast bot that buys after a sharp move of the Binance price"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+updown-core.workspace = true
+updown-exec.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+libm.workspace = true
+serde.workspace = true
+# The model is read number for number.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+tokio.workspace = true
+
+[dev-dependencies]
+updown-exec = { workspace = true, features = ["fake"] }
