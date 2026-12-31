@@ -53,6 +53,8 @@ close to reality:
 - it only gets the shares that were for sale at its price or better, level by level, and the
   shares it took are not there for the next order
 - it pays the fee
+- a pair of one Up and one Down can be made from a dollar, or turned back into one, without a
+  fee
 - the strategy never sees the price to beat before it is published, nor the result
 
 What a test cannot know is how the others would have reacted to your orders. The bigger
@@ -60,7 +62,8 @@ they are, the less you can trust it.
 
 The Strategies page also shows the profit on the last 30% of the markets alone. If you
 choose your settings on many tries, look at that number: a setting that only works on the
-first part was probably luck.
+first part was probably luck. [Find good settings](find-settings.md) explains the search and
+the tests that look for luck. `--delay 2` shows what is left when orders are slower.
 
 The paper bots and the real bot use the same code as the tests. Only the way an order is
 executed changes.
@@ -77,6 +80,8 @@ appears on the Strategies page after 5 to 10 minutes.
 | `paper.json` | the paper bots and their money |
 | `wallets/` | the wallets you analyzed |
 | `runs/` | what the other programs write, see [the files of the bots](bot-files.md) |
-| `real/` | what the real bot spent today |
+| `searches/` | every result of your searches |
+| `more/` | what the [More pages](more-pages.md) learned |
+| `real/` | what the real bot spent today, and what it still waits for |
 
 Everything can be deleted when updown is stopped, except `real/` on a day when you traded.
