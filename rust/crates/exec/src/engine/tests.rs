@@ -86,6 +86,11 @@ struct Bench {
     now: i64,
 }
 
+/// Just after a market opened, so that a test can go forward and stay in it.
+fn opening() -> i64 {
+    window_start(now_ms() / 1000, 5) * 1000 + 1_000
+}
+
 fn market(now: i64) -> Market {
     let start = window_start(now / 1000, 5);
     Market {
@@ -118,7 +123,7 @@ fn limits() -> Limits {
 
 impl Bench {
     fn with(rests: bool, gate: Gate) -> Bench {
-        let now = now_ms();
+        let now = opening();
         let fake = Fake::default();
         let plan = Scripted::new(rests);
         let config = Config {
@@ -468,7 +473,10 @@ async fn live_and_stop(name: &str, end: fn(&Scripted, &std::path::Path)) -> Life
         files,
         tick: Duration::from_millis(20),
     };
-    inputs.send(Input::Market(market(now))).unwrap();
+    // The program reads the real clock: this market opens now, whatever the time is.
+    let mut open = market(now);
+    open.start = now / 1000;
+    inputs.send(Input::Market(open)).unwrap();
     let watcher = {
         let (fake, plan, dir) = (fake.clone(), plan.clone(), dir.clone());
         tokio::spawn(async move {

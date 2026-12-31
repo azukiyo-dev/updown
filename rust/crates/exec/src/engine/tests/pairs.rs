@@ -356,7 +356,7 @@ async fn stopping_with_a_split_on_its_way_keeps_it_counted() {
 
 #[tokio::test(start_paused = true)]
 async fn a_simulation_asks_nothing() {
-    let now = now_ms();
+    let now = opening();
     let config = Config {
         paper: true,
         sync_every_ms: None,

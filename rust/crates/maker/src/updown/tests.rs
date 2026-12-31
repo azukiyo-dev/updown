@@ -6,7 +6,7 @@ use std::fs;
 use tokio::sync::mpsc::UnboundedReceiver;
 use updown_core::clob::ClobMessage;
 use updown_core::clock::now_ms;
-use updown_core::market::{window_start, Market};
+use updown_core::market::Market;
 use updown_core::runfiles::Status;
 use updown_exec::engine::{Config, Engine, Reply};
 use updown_exec::fake::Fake;
@@ -27,14 +27,14 @@ fn token() -> String {
     "7a".repeat(32)
 }
 
+/// Cargo builds the examples in a folder above this test, how far depends on its version.
 fn program() -> PathBuf {
-    let mut folder = std::env::current_exe().unwrap();
-    folder.pop();
-    if folder.ends_with("deps") {
-        folder.pop();
-    }
-    let name = format!("fake_updown{}", std::env::consts::EXE_SUFFIX);
-    folder.join("examples").join(name)
+    let test = std::env::current_exe().unwrap();
+    let name = format!("examples/fake_updown{}", std::env::consts::EXE_SUFFIX);
+    let mut found = test.ancestors().map(|folder| folder.join(&name));
+    found
+        .find(|path| path.exists())
+        .expect("cargo test builds it")
 }
 
 /// The data folder of one test, with what the fake command must do.
@@ -229,8 +229,9 @@ async fn a_command_that_disappeared_sent_nothing() {
     assert!(matches!(split, Answer::Refused(_)));
 }
 
+/// It opens now, so that the test never falls in its last seconds.
 fn market() -> Market {
-    let start = window_start(now_ms() / 1000, 5);
+    let start = now_ms() / 1000;
     Market {
         slug: format!("btc-updown-5m-{start}"),
         asset: "btc".into(),
