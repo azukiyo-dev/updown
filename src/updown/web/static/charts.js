@@ -59,7 +59,10 @@ export function coinChart(market, lines) {
   const x = (time) => 6 + ((time - market.start) / length) * (edge - 6);
   const known = lines.filter((line) => line.price !== null);
   const strike = market.strike ?? (known[0] && known[0].price);
-  const far = Math.max(...known.map((line) => Math.abs(line.price - strike)), (strike || 1) * 5e-5);
+  // A second source of the price, drawn dotted when the lines have one.
+  const other = strike ? lines.filter((line) => line.binance) : [];
+  const seen = [...known.map((line) => line.price), ...other.map((line) => line.binance)];
+  const far = Math.max(...seen.map((price) => Math.abs(price - strike)), (strike || 1) * 5e-5);
   const reach = far * 1.15;
   const zero = (top + bottom) / 2;
   const y = (price) => zero - ((price - strike) / reach) * (zero - top);
@@ -77,6 +80,7 @@ export function coinChart(market, lines) {
     const side = known.at(-1).price >= strike ? "up" : "down";
     content += `<circle cx="${end[0]}" cy="${end[1]}" r="6" class="dot ${side}"/>`;
   }
+  if (other.length) content += `<path d="${path(other.map((l) => [x(l.time), y(l.binance)]))}" class="fair"/>`;
   const fits = edge - last > 120;
   if (fits || known.length === 0 || x(known.at(-1).time) < last - 100) {
     const middle = fits ? (last + edge) / 2 : last - 8;
@@ -100,19 +104,29 @@ export function coinChart(market, lines) {
     if (!line || at > edge) return null;
     return {
       x: x(line.time),
-      lines: [clockSeconds(line.time), coin(line.price), `${gain(line.price - strike)} from the price to beat`],
+      lines: [
+        clockSeconds(line.time),
+        coin(line.price),
+        `${gain(line.price - strike)} from the price to beat`,
+        ...(line.binance ? [`Binance ${coin(line.binance)}`] : []),
+      ],
     };
   });
 }
 
 // The price of Up and its fair price, during one market. `marks` are orders.
-export function oddsChart(market, lines, marks = []) {
+// `windows` are shaded: when the strategy buys, from and to in seconds before the end.
+export function oddsChart(market, lines, marks = [], windows = []) {
   const [wide, edge] = sizes();
   const height = 170;
   const length = market.end - market.start;
   const x = (time) => 6 + ((time - market.start) / length) * (edge - 6);
   const y = (value) => 128 - value * 112;
-  let content = [0, 0.5, 1]
+  const bands = windows.map(([first, last]) => {
+    const from = x(Math.max(market.start, market.end - first));
+    return `<rect x="${from}" y="${y(1)}" width="${Math.max(0, x(market.end - last) - from)}" height="${y(0) - y(1)}" class="band"/>`;
+  });
+  let content = bands.join("") + [0, 0.5, 1]
     .map((v) => `<line x1="6" x2="${edge}" y1="${y(v)}" y2="${y(v)}" class="grid"/><text x="${edge + 9}" y="${y(v) + 5}">${v * 100}¢</text>`)
     .join("");
   const booked = lines.filter((line) => line.bid !== null || line.ask !== null);
@@ -234,6 +248,43 @@ export function profitChart(curve, { from, to, height = 78, labels = false, star
     for (const point of curve) if (point[0] <= time) found = point;
     if (!found) return null;
     return { x: at, lines: [`${day(found[0])}, ${clock(found[0])}`, gain(found[1])] };
+  });
+}
+
+// One curve of dollars over the whole width, with its scale and its dates.
+export function moneyChart(curve, { height = 220, name = "Profit over time" } = {}) {
+  const [wide, edge] = small() ? sizes() : [1220, 1150];
+  const bottom = height - 30;
+  const first = curve[0]?.[0] ?? 0;
+  const last = Math.max(curve.at(-1)?.[0] ?? 1, first + 1);
+  const values = [0, ...curve.map((point) => point[1])];
+  const [high, low] = [Math.max(...values), Math.min(...values)];
+  const room = high - low || 1;
+  const x = (time) => 6 + ((time - first) / (last - first)) * (edge - 6);
+  const y = (value) => 10 + ((high - value) / room) * (bottom - 10);
+  const digits = Math.max(Math.abs(high), Math.abs(low)) < 100 ? 2 : 0;
+  const scale = [0, high, low].filter((value, i) => !i || Math.abs(value) > room * 0.12);
+  let content = scale
+    .map((v) => `<line x1="6" x2="${edge}" y1="${y(v)}" y2="${y(v)}" class="grid"/><text x="${edge + 6}" y="${y(v) + 5}">${gain(v, digits)}</text>`)
+    .join("");
+  const points = [[x(first), y(0)]];
+  let before = 0;
+  for (const [time, value] of curve) {
+    points.push([x(time), y(before)], [x(time), y(value)]);
+    before = value;
+  }
+  const line = path(points);
+  content += `<path d="${line}L${edge} ${y(0)}L6 ${y(0)}Z" class="shade"/><path d="${line}" class="line plain"/>`;
+  const dates = [["start", 6, first], ["middle", (edge + 6) / 2, (first + last) / 2], ["end", edge, last]];
+  content += dates
+    .map(([anchor, at, time]) => `<text x="${at}" y="${height - 8}" text-anchor="${anchor}">${day(time)}, ${clock(time)}</text>`)
+    .join("");
+  const svg = draw(wide, height, content, { class: "chart", role: "img", "aria-label": name });
+  return follow(svg, bottom, (at) => {
+    const time = first + ((at - 6) / (edge - 6)) * (last - first);
+    const found = curve.findLast((point) => point[0] <= time);
+    if (!found || at > edge) return null;
+    return { x: x(found[0]), lines: [`${day(found[0])}, ${clock(found[0])}`, gain(found[1])] };
   });
 }
 

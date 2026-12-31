@@ -3,10 +3,11 @@
 import { ask, day, el, plural, say } from "./dom.js";
 import { bots } from "./bots.js";
 import { markets } from "./markets.js";
+import { more } from "./more.js";
 import { strategies } from "./strategies.js";
 import { wallets } from "./wallets.js";
 
-const PAGES = { markets, strategies, bots, wallets };
+const PAGES = { markets, strategies, bots, wallets, more };
 const page = document.getElementById("page");
 const status = document.getElementById("status");
 const themeButton = document.getElementById("theme");

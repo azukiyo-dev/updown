@@ -1,5 +1,7 @@
 import json
+import re
 import time
+from pathlib import Path
 
 import pytest
 
@@ -75,3 +77,27 @@ def test_without_the_rust_part_the_page_says_what_to_do(tmp_path, monkeypatch):
     monkeypatch.setattr(rust, "find", lambda name="": None)
     with pytest.raises(ValueError, match="cargo build"):
         rust.start_simulator(tmp_path, "btc", 5)
+
+
+def test_the_simulator_can_try_a_family(tmp_path, monkeypatch):
+    started = []
+    monkeypatch.setattr(rust, "find", lambda name="": tmp_path / "sim")
+    monkeypatch.setattr(
+        rust.subprocess, "Popen", lambda command, **how: started.append(command) or Started()
+    )
+    rust.start_simulator(tmp_path, "btc", 5)
+    rust.start_simulator(tmp_path, "btc", 5, "ladders")
+    assert "--strategies" not in started[0]
+    assert started[1][-2:] == ["--strategies", "ladders"]
+    with pytest.raises(ValueError, match="family"):
+        rust.start_simulator(tmp_path, "btc", 5, "--runs-dir")
+
+
+class Started:
+    pid = 7
+
+
+def test_the_families_are_those_of_the_simulator():
+    source = Path(__file__).parents[1] / "rust/crates/maker-sim/src/strategy/presets/tests.rs"
+    counted = dict(re.findall(r'\("([a-z-]+)", (\d+)\)', source.read_text(encoding="utf-8")))
+    assert {name: str(count) for name, count in rust.FAMILIES.items()} == counted

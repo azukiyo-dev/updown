@@ -27,6 +27,10 @@ so that nobody reads half a file.
 | `limits` | list of `{"name", "used", "max"}`, for example `{"name": "Lost today", "used": 4.1, "max": 20}` |
 | `strategies` | list, see below |
 
+These are optional. The page shows them when they are there: in `market`, `strike`, `price`,
+`binance`, `fair` (chance of Up), `chance` (the same, with the caution of the strategy),
+`bids` and `asks` (the three best levels of Up, as `[price, shares]`).
+
 Each strategy has:
 
 | Field | Meaning |
@@ -40,7 +44,12 @@ Each strategy has:
 | `orders` | orders waiting in the book: list of `{"side", "action", "price", "shares"}` |
 | `curve` | profit over time: list of `[time, profit]`, 300 points at most |
 
-`side` is `up` or `down`, `action` is `buy` or `sell`.
+`side` is `up` or `down`, `action` is `buy` or `sell`. For a pair, `side` is `both` and
+`action` is `split` or `merge`.
+
+Optional too: `sending` (orders not answered yet, like `orders`), `entries`, `at_bid` (what
+the shares would bring now), `waits` (what the strategy waits for: list of `{"name", "want",
+"now", "met"}`) and `windows` (when it buys, as `[from, to]` in seconds left).
 
 ## events.jsonl
 
@@ -53,9 +62,19 @@ One line per event, only added, never changed.
 | `side`, `action`, `price`, `shares`, `fee` | for an order or a fill |
 | `profit` | for `settled` and for a sale |
 | `delay` | time between the decision and the answer, in milliseconds |
+| `quote` | for an order, the best price in the book when it was decided |
+| `fair` | for an order, the chance from 0 to 1 that this side wins, as the strategy saw it |
 | `text` | anything a human should read |
 
 A bot never writes a key, a password or a wallet address in these files.
+
+## points.jsonl
+
+Optional. One line per second while a market is open, to draw it again later: `time`,
+`market`, `price`, `strike`, `bid` and `ask` (of Up), `fair`, `binance`. It grows by about
+13 MB per day.
+
+`updown trade` also writes its warnings in `log.txt`, while the live screen is on.
 
 ## stop
 

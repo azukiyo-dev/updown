@@ -2,21 +2,26 @@
 
 import { profitChart, timeAxis } from "./charts.js";
 import { ask, cents, count, el, gain, money, percent, plural, say, tabs } from "./dom.js";
+import { follow } from "./follow.js";
 import { eventCells } from "./strategies.js";
 
 const LOOK = 2000;
+const FIRST = 20; // strategies of the simulator shown before "Show all"
 const FILTERS = [["all", "All"], ["paper", "Paper"], ["real", "Real money"], ["making", "Market making"]];
 const STATUS = { running: "", paused: "Paused", stopped: "Stopped", halted: "Stopped by a limit", lost: "No news" };
 
 let filter = "all";
+let whole = false; // every strategy of the simulator is shown
 
-export function bots(page, about, [wanted]) {
+export function bots(page, about, rest) {
+  // "#bots/follow/<id>" opens one bot in full, "#bots/<id>" selects it in the list.
+  if (rest[0] === "follow") return follow(page, about, rest.slice(1).join("/"));
   const top = el("div", { className: "picks" });
   const lanes = el("div", { className: "lanes" });
   const side = el("aside", { className: "stack" });
   page.append(top, el("div", { className: "split" }, lanes, side));
   let list = [];
-  let chosen = wanted || null;
+  let chosen = rest.join("/") || null;
   let timer = 0;
   let gone = false;
 
@@ -46,9 +51,18 @@ export function bots(page, about, [wanted]) {
     const times = shown.flatMap((bot) => [bot.strategy.curve[0]?.[0], bot.strategy.curve.at(-1)?.[0]]).filter(Boolean);
     const [from, to] = [Math.min(...times), Math.max(...times)];
     const group = (title, some) => (some.length ? [el("h2", {}, title), ...some.map((bot) => lane(bot, from, to))] : []);
+    // The simulator can run hundreds of strategies: the best ones first, the others on demand.
+    const tried = shown.filter((bot) => bot.id.startsWith("maker-sim/"));
+    const hidden = tried.length - FIRST;
+    if (hidden > 0) tried.sort((a, b) => b.strategy.profit - a.strategy.profit);
+    const away = new Set(whole || hidden <= 0 ? [] : tried.slice(FIRST).filter((bot) => bot.id !== chosen));
+    const seen = [...shown.filter((bot) => !tried.includes(bot)), ...tried].filter((bot) => !away.has(bot));
     lanes.replaceChildren(
-      ...group("Follow the price", shown.filter((bot) => bot.strategy.kind !== "making")),
-      ...group("Market making", shown.filter((bot) => bot.strategy.kind === "making")),
+      ...group("Follow the price", seen.filter((bot) => bot.strategy.kind !== "making")),
+      ...group("Market making", seen.filter((bot) => bot.strategy.kind === "making")),
+      hidden > 0
+        ? el("button", { type: "button", className: "quiet", onclick: () => { whole = !whole; drawLanes(); } }, whole ? `Show the best ${FIRST} of the simulator` : `Show all ${count(FIRST + hidden)} of the simulator`)
+        : "",
       times.length > 1 ? el("div", { className: "axis under" }, timeAxis(from, to).map((x) => el("span", {}, x))) : "",
     );
   }
@@ -102,6 +116,7 @@ export function bots(page, about, [wanted]) {
       el("section", { className: "panel" },
         el("h2", {}, s.name),
         el("p", { className: "muted about" }, s.about),
+        el("p", { className: "about" }, el("a", { className: "back", href: `#bots/follow/${encodeURIComponent(bot.id)}` }, "Follow in detail")),
         bot.reason ? el("p", { className: "reason" }, bot.reason) : null,
         (bot.limits || []).map(limit),
         el("dl", { className: "facts one" }, facts.map(([name, value]) => el("div", {}, el("dt", {}, name), el("dd", {}, value)))),
@@ -160,10 +175,16 @@ export function bots(page, about, [wanted]) {
   }
 
   function add() {
-    const names = about.strategies.map((s) => el("option", { value: s.id }, s.name));
-    const strategy = el("select", {}, el("optgroup", { label: "Follow the price" }, names), el("optgroup", { label: "Market making" }, el("option", { value: "making" }, "The market making simulator")));
+    const inGroup = (name) => about.strategies.filter((s) => s.group === name || (name === "Yours" && !about.groups.includes(s.group)));
+    const groups = [...about.groups, "Yours"].map((name) => [name, inGroup(name)]).filter(([, some]) => some.length);
+    const names = groups.map(([label, some]) => el("optgroup", { label }, some.map((s) => el("option", { value: s.id }, s.name))));
+    const strategy = el("select", {}, names, el("optgroup", { label: "Market making" }, el("option", { value: "making" }, "The market making simulator")));
     const preset = el("select", {});
     const market = el("select", {}, about.series.map((x) => el("option", { value: `${x.asset}-${x.minutes}` }, `${x.asset.toUpperCase()} ${x.minutes} min`)));
+    const words = (name) => name.replaceAll("-", " ").replace(/^./, (letter) => letter.toUpperCase());
+    const total = Object.values(about.families).reduce((sum, some) => sum + some, 0);
+    const family = el("select", {}, Object.entries(about.families).map(([name, some]) => el("option", { value: name }, `${words(name)}, ${some}`)), el("option", { value: "all" }, `All, ${total}`));
+    const tries = el("label", {}, el("span", {}, "Strategies to try"), family);
     const cash = el("input", { type: "number", min: 10, max: 1000000, value: 1000 });
     const note = el("p", { className: "muted about" });
     const wrong = el("p", { className: "reason", role: "alert" });
@@ -172,9 +193,10 @@ export function bots(page, about, [wanted]) {
       const making = strategy.value === "making";
       const s = about.strategies.find((x) => x.id === strategy.value);
       rows.forEach((row) => (row.hidden = making));
+      tries.hidden = !making || !about.simulator;
       if (making) {
         note.textContent = about.simulator
-          ? "Starts every market making strategy at once, each with its own pretend money."
+          ? "Starts a group of market making strategies at once, each with its own pretend money."
           : `This part is written in Rust and is not built yet. Run this first: ${about.build}`;
       } else {
         note.textContent = s.about;
@@ -189,7 +211,7 @@ export function bots(page, about, [wanted]) {
       event.preventDefault();
       const [asset, minutes] = market.value.split("-");
       const body = { asset, minutes: Number(minutes), cash: Number(cash.value) };
-      if (strategy.value === "making") body.kind = "making";
+      if (strategy.value === "making") Object.assign(body, { kind: "making", family: family.value });
       else body.strategy = preset.value ? `${strategy.value}:${preset.value}` : strategy.value;
       try {
         const bot = await ask("bots", body);
@@ -209,6 +231,7 @@ export function bots(page, about, [wanted]) {
         note,
         el("label", {}, el("span", {}, "Market"), market),
         rows,
+        tries,
         wrong,
         el("div", { className: "buttons" }, el("button", { type: "submit", className: "main" }, "Start"), el("button", { type: "button", className: "quiet", onclick: () => dialog.close() }, "Cancel")),
       ),
@@ -222,6 +245,7 @@ export function bots(page, about, [wanted]) {
   return () => {
     gone = true;
     clearTimeout(timer);
+    document.querySelector("dialog")?.close();
   };
 }
 

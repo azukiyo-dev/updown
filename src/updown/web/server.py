@@ -11,10 +11,12 @@ from pathlib import Path
 
 from aiohttp import web
 
-from updown import __version__, backtest, rules, runs, rust
+from updown import __version__, backtest, follow, rules, runs, rust
 from updown.board import Board
 from updown.demo import Clock
-from updown.strategies.base import Strategy
+from updown.more import services
+from updown.search.job import Jobs
+from updown.strategies.base import GROUPS, Strategy
 from updown.wallets import Wallets
 
 log = logging.getLogger("updown.web")
@@ -32,7 +34,7 @@ POLICY = (
     " img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'"
 )
 SWEEP = 9  # values tried for one setting
-MOST_STRATEGIES = 12
+MOST_STRATEGIES = 60
 MOST_MARKETS = 300  # of a wallet, sent to the page
 
 
@@ -50,8 +52,10 @@ class Server:
         self.runs = folder / "runs"
         self.strategies = str(strategies) if strategies else None
         self.wallets = Wallets(folder / "wallets")
+        self.more = services(folder / "more", recording, demo)
         self.pool: ProcessPoolExecutor | None = None
         self._busy = asyncio.Lock()
+        self.jobs = Jobs(recording, folder, self.strategies)
 
     def app(self) -> web.Application:
         app = web.Application(middlewares=[self._guard], client_max_size=20_000)
@@ -64,22 +68,38 @@ class Server:
                 web.post("/api/backtest", self.run_backtest),
                 web.post("/api/sweep", self.sweep),
                 web.get("/api/replay", self.replay),
+                web.get("/api/search", self.search_state),
+                web.post("/api/search", self.search),
+                web.post("/api/check", self.check),
                 web.get("/api/bots", self.bots),
                 web.post("/api/bots", self.add_bot),
                 web.post("/api/bots/change", self.change_bot),
                 web.get("/api/bots/events", self.bot_events),
+                web.get("/api/follow", self.follow_report),
+                web.get("/api/follow/live", self.follow_live),
+                web.get("/api/follow/market", self.follow_market),
                 web.get("/api/wallets", self.wallet_list),
                 web.post("/api/wallets", self.add_wallet),
                 web.get("/api/wallets/{address}", self.wallet),
                 web.delete("/api/wallets/{address}", self.remove_wallet),
+                web.get("/api/more/{name}", self.more_view),
+                web.post("/api/more/{name}", self.more_act),
                 web.get("/{name:[a-z0-9_.-]*}", self.file),
             ]
         )
+        app.on_startup.append(self._open)
         app.on_cleanup.append(self._close)
         return app
 
+    async def _open(self, app: web.Application) -> None:
+        for service in self.more.values():
+            await service.open()
+
     async def _close(self, app: web.Application) -> None:
+        await self.jobs.close()
         await self.wallets.close()
+        for service in self.more.values():
+            await service.close()
         if self.pool:
             self.pool.shutdown(wait=False, cancel_futures=True)
 
@@ -121,7 +141,10 @@ class Server:
                 "assets": rules.ASSETS,
                 "series": [{"asset": a, "minutes": m} for a, m in self.board.series],
                 "strategies": [cls.describe() for cls in self.known.values()],
+                "groups": GROUPS,
+                "more": [{"name": s.name, "title": s.title} for s in self.more.values()],
                 "simulator": rust.find() is not None,
+                "families": rust.FAMILIES,
                 "build": rust.BUILD,
             }
         )
@@ -233,11 +256,38 @@ class Server:
             raise web.HTTPNotFound
         return web.json_response(told)
 
+    # Many settings at once, and whether a result is luck
+
+    async def search_state(self, request: web.Request) -> web.Response:
+        return web.json_response(self.jobs.state())
+
+    async def search(self, request: web.Request) -> web.Response:
+        data = await _body(request)
+        if data.get("action") == "stop":
+            self.jobs.stop()
+        elif data.get("action") == "start":
+            job = self._job(data, [str(data["strategy"])])
+            vary = data.get("vary")
+            if vary is not None:
+                vary = [str(word) for word in vary]
+                if not vary:
+                    raise ValueError("Choose at least one setting to vary")
+            await self.jobs.start(job, int(data.get("tries", 500)), vary)
+        else:
+            raise ValueError("Say start or stop")
+        return web.json_response(self.jobs.state())
+
+    async def check(self, request: web.Request) -> web.Response:
+        data = await _body(request)
+        job = self._job(data, [str(data["strategy"])])
+        start = backtest.make(job.strategies[0], self.known)
+        return web.json_response(await self.jobs.check(job, start))
+
     # The bots
 
     async def bots(self, request: web.Request) -> web.Response:
         outside = await asyncio.to_thread(runs.states, self.runs)
-        return web.json_response([b.state() for b in self.board.desk.bots] + outside)
+        return _packed([b.state() for b in self.board.desk.bots] + outside)
 
     async def add_bot(self, request: web.Request) -> web.Response:
         data = await _body(request)
@@ -245,7 +295,9 @@ class Server:
         if data.get("kind") == "making":
             if self.demo:
                 raise ValueError("The simulator needs the live markets, not the demo")
-            return web.json_response({"pid": rust.start_simulator(self.runs, asset, minutes)})
+            family = str(data.get("family", ""))
+            pid = rust.start_simulator(self.runs, asset, minutes, family)
+            return web.json_response({"pid": pid})
         if (asset, minutes) not in self.board.series:
             raise ValueError(f"updown does not follow {asset} {minutes} minutes now")
         cash = float(data.get("cash", 1000))
@@ -280,6 +332,47 @@ class Server:
         run, _, strategy = name.rpartition("/")
         return web.json_response(await asyncio.to_thread(runs.events, self.runs, run, strategy))
 
+    # One bot in detail
+
+    def _paper(self, name: str):
+        """The paper bot of the page with this name, or None for a bot of another program."""
+        if not name.startswith("paper-"):
+            return None
+        bot = self.board.desk.get(int(name.removeprefix("paper-")))
+        if bot is None:
+            raise ValueError("No such bot")
+        return bot
+
+    async def follow_report(self, request: web.Request) -> web.Response:
+        name = request.query["id"]
+        bot = self._paper(name)
+        if bot:
+            found = follow.paper_report(bot, self.board.clock())
+        else:
+            found = await asyncio.to_thread(follow.outside_report, self.runs, name)
+        return _packed(found)
+
+    async def follow_live(self, request: web.Request) -> web.Response:
+        name = request.query["id"]
+        bot = self._paper(name)
+        if bot:
+            return _packed(follow.paper_live(bot, self.board))
+        return _packed(await asyncio.to_thread(follow.outside_live, self.runs, name, self.board))
+
+    async def follow_market(self, request: web.Request) -> web.Response:
+        name, slug = request.query["id"], request.query["market"]
+        bot = self._paper(name)
+        if bot:
+            events = list(bot.events)
+            args = (slug, events, [], self.recording, self.board)
+            found = await asyncio.to_thread(follow.market_replay, *args)
+        else:
+            args = (self.runs, name, slug, self.recording, self.board)
+            found = await asyncio.to_thread(follow.outside_replay, *args)
+        if found is None:
+            raise web.HTTPNotFound
+        return _packed(found)
+
     # The wallets
 
     async def wallet_list(self, request: web.Request) -> web.Response:
@@ -306,6 +399,37 @@ class Server:
     async def remove_wallet(self, request: web.Request) -> web.Response:
         await asyncio.to_thread(self.wallets.delete, request.match_info["address"])
         return web.json_response({"done": True})
+
+    # The extra pages
+
+    def _service(self, request: web.Request):
+        service = self.more.get(request.match_info["name"])
+        if service is None:
+            raise web.HTTPNotFound
+        return service
+
+    async def more_view(self, request: web.Request) -> web.Response:
+        service = self._service(request)
+        response = web.json_response(service.state(request.query))
+        response.enable_compression()
+        return response
+
+    async def more_act(self, request: web.Request) -> web.Response:
+        service, data = self._service(request), await _body(request)
+        action = data.get("action")
+        if action == "start":
+            await service.start()
+        elif action == "stop":
+            await service.stop()
+        else:
+            return web.json_response(await service.act(data))
+        return web.json_response({"done": True})
+
+
+def _packed(data) -> web.Response:
+    response = web.json_response(data)
+    response.enable_compression()
+    return response
 
 
 async def _body(request: web.Request) -> dict:

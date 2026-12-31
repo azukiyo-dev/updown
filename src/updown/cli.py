@@ -13,17 +13,26 @@ from pathlib import Path
 
 import aiohttp
 
-from updown import __version__, demo, rules
+from updown import __version__, demo, rules, terminal
 from updown.backtest import run
 from updown.board import Board
 from updown.desk import Desk
 from updown.engine import SMALLEST_STAKE
 from updown.live import Live
+from updown.real import commands as pair_commands
 from updown.real.exchange import Keys, Polymarket, Rehearsal
 from updown.real.ledger import Ledger, Limits, Lock
-from updown.real.session import Session, check_account, check_region, confirm, summary
+from updown.real.session import (
+    Session,
+    at_a_terminal,
+    check_account,
+    check_region,
+    confirm,
+    summary,
+)
 from updown.real.trader import RealTrader
 from updown.runs import Journal
+from updown.search import commands as search_commands
 from updown.store import Store
 from updown.strategies import load, make
 from updown.web.server import Server, serve
@@ -90,6 +99,7 @@ def build_parser() -> argparse.ArgumentParser:
     trade.add_argument("--real", action="store_true", help="send real orders")
     trade.add_argument("--money", type=float, metavar="$", help="play with this, not all you have")
     trade.add_argument("--strategies", default="strategies", metavar="FOLDER")
+    trade.add_argument("--plain", action="store_true", help="print lines, without the live screen")
 
     test = commands.add_parser(
         "backtest", parents=[data], help="play strategies on the recorded markets"
@@ -98,11 +108,24 @@ def build_parser() -> argparse.ArgumentParser:
     test.add_argument("--market", type=series, default=("btc", 5), help="default: btc-5")
     test.add_argument("--cash", type=float, default=1000, help="default: %(default)s")
     test.add_argument("--demo", action="store_true", help="use the recording of the demo")
+    test.add_argument(
+        "--delay",
+        type=float,
+        default=rules.ORDER_DELAY,
+        metavar="SECONDS",
+        help="time an order takes to arrive, default: %(default)s",
+    )
     test.add_argument("--strategies", default="strategies", metavar="FOLDER")
 
-    commands.add_parser("strategies", help="list the strategies and their settings").add_argument(
-        "--strategies", default="strategies", metavar="FOLDER"
-    )
+    listing = commands.add_parser("strategies", help="list the strategies and their settings")
+    listing.add_argument("--strategies", default="strategies", metavar="FOLDER")
+
+    named = {"run": run_live, "demo": run_demo, "trade": run_trade}
+    named |= {"backtest": run_backtest, "strategies": tell}
+    for name, function in named.items():
+        commands.choices[name].set_defaults(work=function)
+    for module in (search_commands, pair_commands):
+        module.add(commands, data)
     return parser
 
 
@@ -113,10 +136,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
     try:
-        return {
-            "run": run_live, "demo": run_demo, "trade": run_trade, "backtest": run_backtest,
-            "strategies": tell,
-        }[args.command](args)  # fmt: skip
+        return args.work(args)
     except KeyboardInterrupt:
         print("Stopped.")
         return 0
@@ -195,7 +215,7 @@ def run_trade(args: argparse.Namespace) -> int:
     if not args.real:
         asyncio.run(_trade(args, strategy, limits, folder, Rehearsal(args.money or 1000.0)))
         return 0
-    if not sys.stdin.isatty():
+    if not at_a_terminal():
         raise ValueError("Real money has to be started by hand, in a terminal")
     lock = Lock(folder / "lock")
     try:
@@ -222,7 +242,13 @@ async def _trade(args, strategy, limits: Limits, folder: Path, exchange) -> None
         print("\n".join([*lines, "On paper: no order is sent. Add --real to change that."]))
     journal = Journal(Path(args.data) / "runs", "live")
     print("Started. Ctrl+C to stop. Follow it on the Bots page of `updown run`.")
-    await Session(trader, args.market, journal, args.real).run()
+    session = Session(trader, args.market, journal, args.real)
+    screen = terminal.Screen(session, wallet=dollars if args.real else None)
+    if args.plain or not screen.usable():
+        await session.run()
+        return
+    with screen:
+        await screen.during(session.run())
 
 
 def run_backtest(args: argparse.Namespace) -> int:
@@ -234,7 +260,9 @@ def run_backtest(args: argparse.Namespace) -> int:
             raise ValueError("Nothing is recorded yet. Start `updown run`, or add --demo.")
         store = Store(path, read_only=True)
         try:
-            results = run(store.tapes(*args.market), strategies, args.cash)
+            others = any(s.all_coins() for s in strategies)
+            tapes = store.tapes(*args.market, others=others)
+            results = run(tapes, strategies, args.cash, delay=args.delay)
         finally:
             store.close()
     if not results[0].seen:
