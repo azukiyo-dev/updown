@@ -46,10 +46,10 @@ class Round:
         self.moment: Moment | None = None
         self._shape: tuple | None = None
 
-    def look(self, now: float, prices: Prices) -> Moment:
+    def look(self, now: float, prices: Prices, coins: dict[str, Prices]) -> Moment:
         book = self.source.book()
         self._write(book)
-        self.moment = Moment(self.market, now, book, prices)
+        self.moment = Moment(self.market, now, book, prices, coins)
         second = int(now)
         if now >= self.market.start and (not self.lines or self.lines[-1]["time"] != second):
             self.lines.append(line_of(self.moment))
@@ -86,6 +86,7 @@ class Board:
             prices = [(second, price) for _, second, price in tape.oracle if second >= m.start]
             if m.strike:
                 self.results[(m.asset, m.minutes)].append(trace(m, prices))
+            self.desk.finished(m)
 
     def open(self, market: Market, source: LiveBook) -> Round:
         complete = self.clock() < market.start + 1
@@ -101,7 +102,7 @@ class Board:
             prices = self.prices[m.asset]
             if m.strike is None and now >= m.start + 1:
                 m.strike = prices.average_at(m.start)
-            self.desk.tick(r.look(now, prices))
+            self.desk.tick(r.look(now, prices, self.prices))
 
     def result_of(self, market: Market) -> str | None:
         """The winner, from the average published at the end of the market."""

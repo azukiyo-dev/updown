@@ -1,7 +1,7 @@
 import pytest
 from helpers import START, prices
 
-from updown.fair import Prices, chance, soften
+from updown.fair import LastDay, Prices, chance, fat_chance, fit_caution, soften
 from updown.market import Market
 
 END = START + 300
@@ -85,3 +85,69 @@ def test_old_prices_are_forgotten():
     p = prices(START, START + 3000)
     assert min(p.oracle) > START + 1800
     assert min(p.binance) > START + 1800
+
+
+def test_fat_tails_leave_more_room_for_surprises():
+    assert fat_chance(0) == 0.5
+    assert fat_chance(2.015 / (5 / 3) ** 0.5) == pytest.approx(0.95, abs=1e-4)
+    assert fat_chance(-2.571 / (5 / 3) ** 0.5) == pytest.approx(0.025, abs=1e-4)
+    assert fat_chance(4) < chance(4)
+
+
+def test_the_fair_price_tells_what_is_known_and_what_can_still_move():
+    p = prices(START - 900, END - 63)
+    for second in range(END - 62, END - 20):
+        p.add_oracle(second, 101.0)
+    fair = p.fair(Market("btc", 5, START, 100.0), END - 20, lead=0)
+    assert fair.written == pytest.approx(101.0)
+    assert fair.z == pytest.approx((fair.average - 100.0) / fair.spread) or abs(fair.z) == 8
+    early = p.fair(Market("btc", 5, START, 100.0), END - 120, lead=0)
+    assert early.written is None and early.spread > fair.spread
+
+
+def test_a_floor_makes_a_small_lead_less_sure():
+    fair = prices(START - 900, END, price=100.001, wave=0.0001).fair(
+        Market("btc", 5, START, 100.0), END - 1
+    )
+    assert fair.up == 1.0
+    assert 0.5 < fair.floored(1.0) < 0.9
+    assert fair.floored(0) == 1.0
+
+
+def test_the_noise_of_the_last_seconds():
+    p = Prices()
+    for i, second in enumerate(range(START, START + 40)):
+        p.add_oracle(second, 100.0 + (i % 2))
+    assert p.noise(START + 40.5, 30) == pytest.approx(1.0, abs=0.01)
+    assert p.noise(START + 5, 30) is None
+    assert Prices().noise(START, 30) is None
+
+
+def test_a_silence_of_the_oracle_is_measured():
+    p = Prices()
+    for second in (*range(START, START + 20), START + 25, START + 26):
+        p.add_oracle(second, 100.0)
+    assert p.silence(START + 26.5) == 6
+    assert p.silence(START + 35) == pytest.approx(9)
+    assert p.silence(START + 36) == 99
+    assert Prices().silence(START) == 99
+
+
+def test_what_is_usual_over_the_last_day():
+    usual = LastDay()
+    for minute in range(59):
+        usual.add(START + 60 * minute, float(minute + 1))
+        usual.add(START + 60 * minute + 1, 1000.0)  # one value a minute
+    assert usual.level(0.5) is None  # not an hour of history yet
+    usual.add(START + 60 * 59, 60.0)
+    assert (usual.level(0), usual.level(0.25), usual.level(1)) == (1.0, 16.0, 60.0)
+    usual.add(START + 86400 + 1800, 5.0)
+    assert usual.level(0.5) is None  # the old values are gone
+
+
+def test_the_caution_that_fits_past_forecasts():
+    # Forecasts at 2 usual moves that came true 7 times out of 10 were too sure.
+    points = [(2.0, 1.0)] * 70 + [(2.0, 0.0)] * 30
+    best = fit_caution(points, 0.5, 8)
+    assert chance(2.0 / best) == pytest.approx(0.7, abs=0.005)
+    assert fit_caution(points, 0.5, 2) == 2

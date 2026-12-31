@@ -12,7 +12,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 from updown import rules
-from updown.fair import Fair, Prices
+from updown.fair import Fair, Prices, soften
 from updown.market import Book, Market
 
 if TYPE_CHECKING:
@@ -24,12 +24,19 @@ LARGEST_STAKE = 50.0
 
 @dataclass(slots=True)
 class Order:
-    side: str  # "up" or "down"
-    action: str  # "buy" or "sell"
+    side: str  # "up" or "down", or "both" to split and merge
+    action: str  # "buy", "sell", "split" or "merge"
     limit: float  # the worst price accepted
     dollars: float = 0.0  # for a purchase
-    shares: float = 0.0  # for a sale
+    shares: float = 0.0  # for a sale, a split or a merge, or a purchase counted in shares
     why: str = ""
+
+    @property
+    def cost(self) -> float:
+        """The most it can take from the money left, without the fee."""
+        if self.action == "buy":
+            return self.dollars or self.shares * self.limit
+        return self.shares if self.action == "split" else 0.0
 
 
 @dataclass(slots=True)
@@ -51,8 +58,10 @@ class Hand:
     sales: int = 0
     last_buy: float = 0.0
     last_side: str | None = None
+    both: bool = False  # bought on the two sides
     bought: float = 0.0  # shares bought in total
     spent: float = 0.0
+    pairs: float = 0.0  # dollars split in total
     memory: SimpleNamespace = field(default_factory=SimpleNamespace)  # notes of the strategy
 
     @property
@@ -63,14 +72,31 @@ class Hand:
                 return side
         return None
 
+    @property
+    def played(self) -> bool:
+        return bool(self.entries or self.pairs)
+
+    def average(self, side: str) -> float | None:
+        """What a share of this side cost, with its fee."""
+        shares = self.shares[side]
+        return self.paid[side] / shares if shares else None
+
 
 class Moment:
     """One instant of one market, the same for all the strategies."""
 
-    __slots__ = ("_fair", "book", "left", "market", "now", "prices")
+    __slots__ = ("_fair", "book", "coins", "left", "market", "now", "prices")
 
-    def __init__(self, market: Market, now: float, book: Book, prices: Prices):
+    def __init__(
+        self,
+        market: Market,
+        now: float,
+        book: Book,
+        prices: Prices,
+        coins: dict[str, Prices] | None = None,
+    ):
         self.market, self.now, self.book, self.prices = market, now, book, prices
+        self.coins = coins or {market.asset: prices}  # every coin that is followed
         self.left = market.end - now  # seconds before the end
         self._fair: dict[float, Fair | None] = {}
 
@@ -116,8 +142,26 @@ class View:
         dollars = min(max(self.capital * percent / 100, SMALLEST_STAKE), LARGEST_STAKE)
         return Order(side, "buy", limit, dollars=dollars, why=why)
 
+    def buy_shares(self, side: str, limit: float, shares: float, why: str = "") -> Order:
+        """Buy a number of shares, to have as many on both sides for example."""
+        return Order(side, "buy", limit, shares=shares, why=why)
+
+    def sell(self, side: str, limit: float, shares: float, why: str = "") -> Order:
+        return Order(side, "sell", limit, shares=min(shares, self.hand.shares[side]), why=why)
+
     def sell_all(self, side: str, why: str = "") -> Order:
         return Order(side, "sell", 0.01, shares=self.hand.shares[side], why=why)
+
+    def split(self, pairs: float, why: str = "") -> Order:
+        """Turn dollars into as many shares of Up and of Down."""
+        return Order("both", "split", 1.0, shares=pairs, why=why)
+
+    def merge(self, pairs: float | None = None, why: str = "") -> Order:
+        """Turn pairs of Up and Down back into dollars, all of them by default."""
+        have = min(self.hand.shares.values())
+        return Order(
+            "both", "merge", 1.0, shares=have if pairs is None else min(pairs, have), why=why
+        )
 
 
 class PaperExchange:
@@ -127,17 +171,24 @@ class PaperExchange:
         self._taken: dict[tuple, tuple[float, float]] = {}
 
     def fill(self, order: Order, book: Book) -> Fill | None:
+        if order.action in ("split", "merge"):
+            return Fill(1.0, order.shares, 0.0) if order.shares > 0 else None
         buying = order.action == "buy"
         levels = book.asks(order.side) if buying else book.bids(order.side)
         shares = cost = fee = 0.0
         for price, size in levels:
             if (price > order.limit + 1e-9) if buying else (price < order.limit - 1e-9):
                 break
-            key = (order.side, order.action, price)
+            # Down is the mirror of Up: the same shares must not be taken from both sides.
+            up = order.side == "up"
+            key = (buying == up, price if up else round(1 - price, 3))
             seen, used = self._taken.get(key, (size, 0.0))
             if seen != size:  # the level changed, what we took is already counted
                 used = 0.0
-            wanted = (order.dollars - cost) / price if buying else order.shares - shares
+            if order.shares:
+                wanted = order.shares - shares
+            else:
+                wanted = (order.dollars - cost) / price
             take = min(wanted, size - used)
             if take <= 0.01:
                 if wanted <= 0.01:
@@ -172,7 +223,11 @@ class Trader:
     @property
     def capital(self) -> float:
         """Money left, plus what the open positions cost."""
-        return self.cash + sum(sum(hand.paid.values()) for hand in self.hands.values())
+        # Asked at every tick, so a plain loop: a search spends much of its time here.
+        total = self.cash
+        for hand in self.hands.values():
+            total += hand.paid["up"] + hand.paid["down"]
+        return total
 
     @property
     def profit(self) -> float:
@@ -187,8 +242,8 @@ class Trader:
 
     def tick(self, moment: Moment) -> None:
         """Execute the orders that are due, then ask the strategy."""
-        hand = self.hand(moment.market)
-        slug = moment.market.slug
+        slug = moment.market.slug  # built at each call, so only once here
+        hand = self.hands.get(slug) or self.hand(moment.market)
         if self.waiting:
             due = [w for w in self.waiting if w[1] == slug and w[0] <= moment.now]
             for item in due:
@@ -198,18 +253,24 @@ class Trader:
                 return
         if not moment.fresh or moment.left <= 0:
             return
-        order = self.strategy.decide(View(moment, hand, self.cash, self.capital))
-        if order:
+        orders = self.strategy.decide(View(moment, hand, self.cash, self.capital))
+        for order in [orders] if isinstance(orders, Order) else orders or []:
             self.send(order, moment)
 
     def send(self, order: Order, moment: Moment) -> None:
-        self.waiting.append((moment.now + self.delay, moment.market.slug, order))
+        delay = rules.CHAIN_DELAY if order.action in ("split", "merge") else self.delay
+        self.waiting.append((moment.now + delay, moment.market.slug, order))
         self.note("order", moment, order, price=order.limit, text=order.why)
 
     def _execute(self, order: Order, moment: Moment, hand: Hand) -> None:
-        if order.action == "buy" and order.dollars * 1.05 > self.cash:
+        margin = 1.05 if order.action == "buy" else 1
+        if order.cost * margin > self.cash:
             self.note("refused", moment, order, text="Not enough money")
             return
+        if order.action == "sell":
+            order.shares = min(order.shares, hand.shares[order.side])
+        elif order.action == "merge":
+            order.shares = min(order.shares, *hand.shares.values())
         fill = self.exchanges[moment.market.slug].fill(order, moment.book)
         if fill is None:
             self.note("refused", moment, order, text="The price moved before the order arrived")
@@ -219,11 +280,28 @@ class Trader:
     def apply(self, order: Order, fill: Fill, moment: Moment, hand: Hand) -> None:
         """Count an executed order."""
         side, amount, profit = order.side, fill.price * fill.shares, None
-        if order.action == "buy":
+        if order.action == "split":
+            change = -amount
+            for one in hand.shares:
+                hand.shares[one] += fill.shares
+                hand.paid[one] += amount / 2
+            hand.pairs += fill.shares
+        elif order.action == "merge":
+            change, cost = amount, 0.0
+            for one in hand.shares:
+                part = min(1.0, fill.shares / hand.shares[one])
+                cost += hand.paid[one] * part
+                hand.paid[one] *= 1 - part
+                hand.shares[one] -= fill.shares
+                if hand.shares[one] < 0.01:
+                    hand.shares[one] = hand.paid[one] = 0.0
+            profit = change - cost
+        elif order.action == "buy":
             change = -amount - fill.fee
             hand.shares[side] += fill.shares
             hand.paid[side] += amount + fill.fee
             hand.entries += 1
+            hand.both |= hand.last_side not in (None, side)
             hand.last_buy, hand.last_side = moment.now, side
             hand.bought += fill.shares
             hand.spent += amount
@@ -251,14 +329,14 @@ class Trader:
         hand = self.hands.pop(slug, None)
         self.exchanges.pop(slug, None)
         self.waiting = [w for w in self.waiting if w[1] != slug]
-        if hand is None or not hand.entries or market.winner is None:
+        if hand is None or not hand.played or market.winner is None:
             return None
         value = hand.shares[market.winner]
         self.cash += value
         profit = hand.money + value
-        if profit > 0:
+        if profit > 1e-9:
             self.won += 1
-        else:
+        elif profit < -1e-9:  # pairs made and merged back are not a loss
             self.lost += 1
         self.curve.append((now, self.profit))
         if self.on_event:
@@ -284,5 +362,11 @@ class Trader:
                 "side": order.side,
                 "action": order.action,
             }
+            if kind == "order" and order.side != "both":
+                # For the follow-up page: the best price then, and the chance of this side.
+                seen = moment.ask if order.action == "buy" else moment.bid
+                more["quote"], fair = seen(order.side), moment.fair()
+                if fair:
+                    more["fair"] = soften(fair.of(order.side), getattr(self.strategy, "caution", 1))
             event |= {k: round(v, 5) if isinstance(v, float) else v for k, v in more.items()}
             self.on_event({k: v for k, v in event.items() if v not in (None, "")})

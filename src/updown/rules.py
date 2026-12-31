@@ -20,6 +20,7 @@ AVERAGE_LAG = 3
 FEE = 0.07
 SMALLEST_ORDER = 1.0  # dollars
 ORDER_DELAY = 0.2  # seconds between a decision and its execution
+CHAIN_DELAY = 5.0  # seconds to turn a dollar into one Up and one Down, or back
 
 
 def fee(price: float, shares: float = 1.0) -> float:

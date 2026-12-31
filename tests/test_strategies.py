@@ -19,7 +19,8 @@ def test_every_strategy_describes_itself(cls):
         assert setting.low <= setting.value <= setting.high, setting.key
     for name, values in cls.presets.items():
         assert set(values) <= {s.key for s in cls.settings}
-        cls(name)
+        assert make(f"{cls.id}:{name}").preset == name  # a name must survive the short text
+        cls(name, **{key: value for key, value in values.items()})  # within the ranges
 
 
 def test_a_strategy_is_written_as_a_short_text():

@@ -11,14 +11,16 @@ from datetime import datetime, timezone
 from heapq import merge
 from multiprocessing import parent_process
 
-from updown.engine import Moment, Trader
+from updown.engine import Hand, Moment, Trader
 from updown.fair import Prices
+from updown.rules import ORDER_DELAY
 from updown.store import Store
 from updown.strategies import load, make
 from updown.strategies.base import Setting, Strategy
 from updown.tape import Tape
 
 STRIKE_DELAY = 2.0  # the price to beat is published about two seconds after the start
+BEFORE = 12  # markets seen before the one that is replayed
 CHECK = 0.3  # the last part of the markets, shown apart
 
 
@@ -92,11 +94,37 @@ def events(tape: Tape) -> Iterator[tuple]:
     )
 
 
-def play(tape: Tape, traders: list[Trader], prices: Prices) -> None:
-    """Send everything that happened in one market to the traders, in order."""
+def _with_others(tape: Tape) -> Iterator[tuple]:
+    """The same with the prices of the other coins: 3 oracle, 4 Binance."""
+    names = [other.market.asset for other in tape.others]
+    prices = (replace(other, books=[]) for other in tape.others)
+    coins = (
+        ((now, kind + 3, (name, value)) for now, kind, value in events(coin))
+        for name, coin in zip(names, list(prices))
+    )
+    return merge(events(tape), *coins, key=lambda event: event[:2])
+
+
+def play(
+    tape: Tape,
+    traders: list[Trader],
+    prices: Prices,
+    coins: dict[str, Prices] | None = None,
+) -> None:
+    """Send everything that happened in one market to the traders, in order. `coins` keeps
+    the prices of the other coins from one market to the next."""
     market = replace(tape.market, strike=None, close=None, winner=None)
+    coins = {} if coins is None else coins
+    coins[market.asset] = prices
     book = None
-    for now, kind, value in events(tape):
+    for now, kind, value in _with_others(tape) if tape.others else events(tape):
+        if kind > 2:
+            other = coins.setdefault(value[0], Prices())
+            if kind == 3:
+                other.add_oracle(*value[1])
+            else:
+                other.add_binance(now, value[1])
+            continue
         if kind == 0:
             prices.add_oracle(*value)
         elif kind == 1:
@@ -107,7 +135,7 @@ def play(tape: Tape, traders: list[Trader], prices: Prices) -> None:
             market.strike = tape.market.strike
         if book is None or kind == 1 or now >= market.end:
             continue
-        moment = Moment(market, now, book, prices)
+        moment = Moment(market, now, book, prices, coins)
         for trader in traders:
             trader.tick(moment)
 
@@ -117,35 +145,40 @@ def run(
     strategies: list[Strategy],
     cash: float = 1000.0,
     on_step: Callable[[int], None] | None = None,
+    delay: float = ORDER_DELAY,
 ) -> list[Result]:
-    results = [Result(s, Trader(s, cash)) for s in strategies]
+    results = [Result(s, Trader(s, cash, delay=delay)) for s in strategies]
     traders = [r.trader for r in results]
-    prices: Prices | None = None
+    prices, coins = Prices(), {}
     for index, tape in enumerate(tapes):
-        if prices is None:
-            prices = Prices()
-        play(tape, traders, prices)
+        play(tape, traders, prices, coins)
         for result in results:
             result.seen += 1
             hand = result.trader.hands.get(tape.market.slug)
             profit = result.trader.settle(tape.market, tape.market.end)
+            result.strategy.finished(tape.market)
             if profit is not None:
                 result.markets.append(
                     {
                         "index": index,
                         "start": tape.market.start,
                         "winner": tape.market.winner,
-                        "side": hand.last_side,
+                        "side": side_of(hand),
                         "orders": hand.entries,
                         "sold": hand.side is None,
-                        "price": round(hand.spent / hand.bought, 4),
-                        "spent": round(hand.spent, 2),
+                        "price": round(hand.spent / hand.bought, 4) if hand.bought else None,
+                        "spent": round(hand.spent + hand.pairs, 2),
                         "profit": round(profit, 2),
                     }
                 )
         if on_step:
             on_step(index + 1)
     return results
+
+
+def side_of(hand: Hand) -> str:
+    """What was played in a market: "up", "down" or "both"."""
+    return "both" if hand.pairs or hand.both else hand.last_side
 
 
 @dataclass(frozen=True, slots=True)
@@ -166,8 +199,10 @@ def work(job: Job) -> list[dict]:
     known = load(job.folder)
     store = Store(job.path, read_only=True)
     try:
-        tapes = store.tapes(job.asset, job.minutes, job.first, job.last)
-        results = run(tapes, [make(text, known) for text in job.strategies], job.cash)
+        strategies = [make(text, known) for text in job.strategies]
+        others = any(s.all_coins() for s in strategies)
+        tapes = store.tapes(job.asset, job.minutes, job.first, job.last, others=others)
+        results = run(tapes, strategies, job.cash)
         return [r.summary() for r in results]
     finally:
         store.close()
@@ -217,7 +252,9 @@ def replay(
     `before` are the markets just before, for the strategies that need some history."""
     prices = Prices()
     for earlier in before:
-        play(earlier, [], prices)
+        warm = Trader(strategy, cash)
+        play(earlier, [warm], prices)
+        strategy.finished(earlier.market)
     notes: list[dict] = []
     trader = Trader(strategy, cash, on_event=notes.append)
     lines: list[dict] = []
@@ -242,11 +279,14 @@ def replay_from(
     """The same, reading the recording. Another process can do it."""
     store = Store(path, read_only=True)
     try:
-        tape = store.tape(asset, minutes, start)
+        strategy = make(text, load(folder))
+        others = strategy.all_coins()
+        tape = store.tape(asset, minutes, start, others)
         if tape is None or tape.market.winner is None:
             return None
-        before = list(store.tapes(asset, minutes, start - 1200, start - 1))
-        return replay(tape, make(text, load(folder)), cash, before)
+        first = start - BEFORE * minutes * 60
+        before = list(store.tapes(asset, minutes, first, start - 1, others=others))
+        return replay(tape, strategy, cash, before)
     finally:
         store.close()
 

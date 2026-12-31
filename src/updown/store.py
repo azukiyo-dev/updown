@@ -81,20 +81,37 @@ class Store:
         return [_market(row) for row in rows]
 
     def tapes(
-        self, asset: str, minutes: int, first: int = 0, last: int = 1 << 40
+        self,
+        asset: str,
+        minutes: int,
+        first: int = 0,
+        last: int = 1 << 40,
+        others: bool = False,
     ) -> Iterator[Tape]:
-        """The finished markets, the oldest first."""
+        """The finished markets, the oldest first. `others` adds the coins recorded with it."""
         rows = self.db.execute(
             f"SELECT {COLUMNS}, tape FROM markets WHERE asset=? AND minutes=?"
             " AND start BETWEEN ? AND ? AND winner IS NOT NULL ORDER BY start",
             (asset, minutes, first, last),
         )
         for row in rows:
-            yield Tape.unpack(_market(row[:-1]), row[-1])
+            yield self._tape(row, others)
 
-    def tape(self, asset: str, minutes: int, start: int) -> Tape | None:
+    def tape(self, asset: str, minutes: int, start: int, others: bool = False) -> Tape | None:
         row = self.db.execute(
             f"SELECT {COLUMNS}, tape FROM markets WHERE asset=? AND minutes=? AND start=?",
             (asset, minutes, start),
         ).fetchone()
-        return Tape.unpack(_market(row[:-1]), row[-1]) if row else None
+        return self._tape(row, others) if row else None
+
+    def _tape(self, row: tuple, others: bool) -> Tape:
+        tape = Tape.unpack(_market(row[:-1]), row[-1])
+        if others:
+            m = tape.market
+            rows = self.db.execute(
+                f"SELECT {COLUMNS}, tape FROM markets WHERE asset<>? AND minutes=? AND start=?"
+                " ORDER BY asset",
+                (m.asset, m.minutes, m.start),
+            )
+            tape.others = [Tape.unpack(_market(other[:-1]), other[-1]) for other in rows]
+        return tape

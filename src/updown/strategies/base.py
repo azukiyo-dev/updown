@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import ClassVar
 
 from updown.engine import Order, View
+from updown.market import Market
 
 
 @dataclass(frozen=True, slots=True)
@@ -18,12 +19,18 @@ class Setting:
     step: float
     unit: str = ""
     help: str = ""
+    section: str = ""  # folded on the page under this name
+
+
+# The groups of the Strategies page, in their order.
+GROUPS = ("Last minute", "Follow the book", "Follow the coin", "Both sides")
 
 
 class Strategy:
     id: ClassVar[str] = ""
     name: ClassVar[str] = ""
     about: ClassVar[str] = ""
+    group: ClassVar[str] = "Yours"
     settings: ClassVar[tuple[Setting, ...]] = ()
     # Named groups of settings. Each one only says what it changes.
     presets: ClassVar[dict[str, dict[str, float]]] = {}
@@ -50,17 +57,26 @@ class Strategy:
             setattr(self, key, value)
         self.key = self.id if preset is None else f"{self.id}:{preset}"
 
-    def decide(self, view: View) -> Order | None:
-        """Called several times per second. Return an order, or nothing."""
+    def decide(self, view: View) -> Order | list[Order] | None:
+        """Called several times per second. Return an order, several, or nothing."""
         raise NotImplementedError
+
+    def all_coins(self) -> bool:
+        """True to find the prices of every recorded coin in `view.coins`."""
+        return False
+
+    def finished(self, market: Market) -> None:
+        """Called at the end of each market, played or not, with its winner. Use it to
+        remember something from one market to the next."""
 
     @classmethod
     def describe(cls) -> dict:
-        fields = ("key", "label", "value", "low", "high", "step", "unit", "help")
+        fields = ("key", "label", "value", "low", "high", "step", "unit", "help", "section")
         return {
             "id": cls.id,
             "name": cls.name,
             "about": cls.about,
+            "group": cls.group,
             "minutes": list(cls.minutes),
             "before_opening": cls.before_opening,
             "settings": [{f: getattr(s, f) for f in fields} for s in cls.settings],
@@ -69,6 +85,11 @@ class Strategy:
                 for name, values in cls.presets.items()
             ],
         }
+
+
+def section(name: str, *settings: Setting) -> tuple[Setting, ...]:
+    """Settings that are folded together on the page, for those that few people change."""
+    return tuple(replace(setting, section=name) for setting in settings)
 
 
 def stake(value: float) -> Setting:

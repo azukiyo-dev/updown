@@ -18,6 +18,7 @@ class Tape:
     oracle: list[tuple[float, int, float]] = field(default_factory=list)  # arrival, second, price
     binance: list[tuple[float, float]] = field(default_factory=list)  # time, price
     trades: list[tuple[float, str, float, float]] = field(default_factory=list)  # Up side
+    others: list[Tape] = field(default_factory=list)  # the other coins at the same time
 
     def pack(self) -> bytes:
         """Small integers and differences compress much better than times and prices."""

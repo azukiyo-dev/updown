@@ -11,6 +11,7 @@ from updown.strategies.fair_price import highest_price
 class SuddenDrop(Strategy):
     id = "sudden-drop"
     name = "Sudden drop"
+    group = "Last minute"
     about = (
         "Sometimes a wave of sellers pushes one side down by 25 cents in a few seconds while"
         " Bitcoin does not move. It buys that side, even when it is no longer the favorite."
@@ -27,6 +28,8 @@ class SuddenDrop(Strategy):
         Setting("against", "Skip if Binance moves against it", 1, 0, 20, 0.1, "bp in 5 s"),
         Setting("leave", "Sell when the chance falls under", 0.30, 0, 0.5, 0.01),
         stake(2),
+        Setting("edge_more", "Edge of the next orders", 0, 0, 0.6, 0.01, "$", "0 for the same."),
+        Setting("against_over", "Binance move measured over", 5, 1, 60, 1, "s"),
     )
     presets = {"Original": {}}
 
@@ -56,9 +59,10 @@ class SuddenDrop(Strategy):
             if ask is None or not self.lowest <= ask <= self.highest:
                 continue
             value = up if wanted == "up" else 1 - up
-            if value - ask - rules.fee(ask) < self.edge:
+            edge = self.edge_more if self.edge_more and view.hand.entries else self.edge
+            if value - ask - rules.fee(ask) < edge:
                 continue
-            move = view.prices.move(5, view.now)
+            move = view.prices.move(self.against_over, view.now)
             if move is not None and (move if wanted == "up" else -move) <= -self.against:
                 continue
             if view.hand.shares[other(wanted)]:
@@ -66,5 +70,5 @@ class SuddenDrop(Strategy):
             counts[part] += 1
             view.memory.side = wanted
             why = f"Worth {value:.2f}, sold {ask:.2f}"
-            return view.buy(wanted, highest_price(ask, value, self.edge), self.stake, why)
+            return view.buy(wanted, highest_price(ask, value, edge), self.stake, why)
         return None

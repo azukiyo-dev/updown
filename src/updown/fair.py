@@ -7,8 +7,9 @@ price and from how much the price usually moves in one second.
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
-from math import erfc, sqrt
+from math import atan, cos, erfc, hypot, pi, sin, sqrt
 from statistics import NormalDist
 
 from updown.market import Market
@@ -25,8 +26,33 @@ def chance(z: float) -> float:
     return 0.5 * erfc(-z / sqrt(2))
 
 
+def fat_chance(z: float) -> float:
+    """Like chance(), but big surprises are more common (Student t, 5 degrees of freedom)."""
+    angle = atan(z / sqrt(3))
+    c = cos(angle)
+    return 0.5 + (angle + sin(angle) * (c + 2 / 3 * c**3)) / pi
+
+
 def clip(z: float) -> float:
     return max(-8.0, min(8.0, z))
+
+
+def fit_caution(points: list[tuple[float, float]], low: float, high: float) -> float:
+    """The caution that would have fitted past forecasts best.
+
+    A point is a distance in usual moves, and 1 if that side won, 0 if it lost."""
+
+    def error(k: float) -> float:
+        return sum((chance(z / k) - won) ** 2 for z, won in points)
+
+    golden = (sqrt(5) - 1) / 2
+    for _ in range(40):
+        left, right = high - golden * (high - low), low + golden * (high - low)
+        if error(left) < error(right):
+            high = right
+        else:
+            low = left
+    return round((low + high) / 2, 3)
 
 
 def soften(p: float, factor: float) -> float:
@@ -45,9 +71,20 @@ class Fair:
     z: float  # the same distance, counted in usual moves
     known: int  # how many of the 60 prices are known
     noise: float  # how much the price moves in one second
+    spread: float = 0.0  # how much the average can still move, in usual dollars
+    written: float | None = None  # the average of the known prices
 
     def of(self, side: str) -> float:
         return self.up if side == "up" else 1 - self.up
+
+    def floored(self, bp: float) -> float:
+        """The chance of Up when the average is never trusted closer than a few
+        hundredths of a percent (basis points) of the price."""
+        strike = self.average / (1 + self.distance / 1e4)
+        total = hypot(self.spread, bp * 1e-4 * strike)
+        if not total:
+            return self.up
+        return chance(clip((self.average - strike) / total))
 
 
 def spread_of(values: list[float]) -> float:
@@ -55,6 +92,32 @@ def spread_of(values: list[float]) -> float:
         return 0.0
     mean = sum(values) / len(values)
     return sqrt(sum((v - mean) ** 2 for v in values) / len(values))
+
+
+class LastDay:
+    """One value a minute over the last day, to compare now with what is usual."""
+
+    def __init__(self):
+        self._values: deque[tuple[int, float]] = deque()
+
+    def due(self, now: float) -> bool:
+        """A new minute that has no value yet."""
+        return not self._values or self._values[-1][0] < int(now // 60)
+
+    def add(self, now: float, value: float | None) -> None:
+        if value is None or value <= 0 or not self.due(now):
+            return
+        minute = int(now // 60)
+        self._values.append((minute, value))
+        while minute - self._values[0][0] > 24 * 60:
+            self._values.popleft()
+
+    def level(self, share: float) -> float | None:
+        """The value that this share of the last day stayed under. Unknown before an hour."""
+        if len(self._values) < 60:
+            return None
+        values = sorted(value for _, value in self._values)
+        return values[round(share * (len(values) - 1))]
 
 
 class Prices:
@@ -122,6 +185,30 @@ class Prices:
         new = self.near(self.binance, int(now - 1.25))
         old = self.near(self.binance, int(now - seconds - 1.25))
         return (new / old - 1) * 1e4 if new and old else None
+
+    def noise(self, now: float, seconds: int = 30) -> float | None:
+        """How much the oracle moved in one second lately, in dollars."""
+        last = next((s for s in range(int(now), int(now) - 10, -1) if s in self.oracle), None)
+        if last is None:
+            return None
+        key = ("noise", seconds, last)
+        if key not in self._noise:
+            moves = [
+                self.oracle[s] - self.oracle[s - 1]
+                for s in range(last - seconds + 1, last + 1)
+                if s in self.oracle and s - 1 in self.oracle
+            ]
+            if len(moves) < 10:
+                return None
+            self._noise[key] = spread_of(moves)
+        return self._noise[key]
+
+    def silence(self, now: float, seconds: int = 10) -> float:
+        """The longest time without an oracle price lately, 99 if there is none."""
+        found = [s for s in range(int(now) - seconds, int(now) + 1) if s in self.oracle]
+        if len(found) < 2:
+            return 99.0
+        return max(*(b - a for a, b in zip(found, found[1:])), now - found[-1])
 
     def step_move(self, seconds: int, now: float) -> float | None:
         """The usual move of Binance in one second, in basis points."""
@@ -195,11 +282,13 @@ class Prices:
         distance = (average / strike - 1) * 1e4
         if left == 0 or noise == 0:
             z = 8.0 if average >= strike else -8.0
-            return Fair(1.0 if z > 0 else 0.0, average, distance, z, len(known), noise)
+            up = 1.0 if z > 0 else 0.0
+            return Fair(up, average, distance, z, len(known), noise, 0.0, average)
         # Each remaining price adds its own move to all the ones after it.
         spread = noise * sqrt(left * (left + 1) * (2 * left + 1) / 6)
         z = clip((total - AVERAGE * strike) / spread)
-        return Fair(chance(z), average, distance, z, len(known), noise)
+        written = sum(known) / len(known)
+        return Fair(chance(z), average, distance, z, len(known), noise, spread / AVERAGE, written)
 
     def _early(self, market: Market, now: float, lead: float) -> Fair | None:
         """Before the last minute, no price of the final average is known."""
@@ -218,4 +307,4 @@ class Prices:
         spread = sqrt(wait * slow**2 + inside * noise**2)
         distance = (price / market.strike - 1) * 1e4
         z = clip((price - market.strike) / spread)
-        return Fair(chance(z), price, distance, z, 0, noise)
+        return Fair(chance(z), price, distance, z, 0, noise, spread)

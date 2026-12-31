@@ -19,6 +19,7 @@ from updown.strategies.base import Strategy
 
 log = logging.getLogger("updown.desk")
 EVENTS = 200
+PAST = 50  # finished markets a new bot hears about
 
 
 def describe(t: Trader) -> dict:
@@ -84,6 +85,7 @@ class Desk:
     ):
         self.path, self.known, self.clock = path, known, clock
         self.bots: list[Bot] = []
+        self._past: dict[tuple[str, int], deque[Market]] = {}
         self._load()
 
     def add(self, text: str, asset: str, minutes: int, cash: float = 1000.0) -> Bot:
@@ -97,6 +99,8 @@ class Desk:
         number = max((b.number for b in self.bots), default=0) + 1
         bot = Bot(number, text, asset, minutes, Trader(strategy, cash))
         bot.started = self.clock()
+        for market in self._past.get((asset, minutes), []):
+            strategy.finished(market)
         self.bots.append(bot)
         self.save()
         return bot
@@ -131,8 +135,19 @@ class Desk:
         for bot in self.bots:
             if market.slug in bot.trader.hands:
                 changed |= bot.trader.settle(market, self.clock()) is not None
+        self.finished(market)
         if changed:
             self.save()
+
+    def finished(self, market: Market) -> None:
+        """Tell the strategies how a market ended. A bot added later hears about it too."""
+        if market.winner is None:
+            return
+        series = (market.asset, market.minutes)
+        self._past.setdefault(series, deque(maxlen=PAST)).append(market)
+        for bot in self.bots:
+            if (bot.asset, bot.minutes) == series:
+                bot.trader.strategy.finished(market)
 
     def save(self) -> None:
         """Money in an open market counts for what it cost."""
