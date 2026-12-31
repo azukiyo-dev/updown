@@ -1,20 +1,26 @@
 //! `updown-maker`: a market maker for the 5 minute Up or Down markets.
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{bail, Result};
 use clap::Parser;
 use updown_core::market::is_asset;
 use updown_exec::feeds::{binance_feed, book_feed, oracle_feed};
+use updown_exec::pairs::Splitting;
 use updown_exec::start::{launch, Bot, Options};
 use updown_exec::strategy::Strategy;
 
 mod presets;
 mod quote;
 mod strategy;
+mod tape;
+mod updown;
 
 use presets::{find, Preset, PRESETS, SIZE};
 use strategy::Maker;
+use tape::Tape;
+use updown::{Updown, RELAYER_ADDRESS, RELAYER_KEY};
 
 /// No order goes out on a book silent for longer, and the waiting ones are cancelled.
 const MAX_BOOK_AGE_MS: i64 = 20_000;
@@ -43,6 +49,18 @@ struct Args {
     #[arg(long)]
     list: bool,
 
+    /// Also write what the public feeds send to this file, to replay it in the simulator
+    #[arg(long, value_name = "FILE")]
+    tape: Option<PathBuf>,
+
+    /// The `updown` command of the Python package, which splits and merges with real money
+    #[arg(long, value_name = "PROGRAM", default_value = "updown")]
+    updown: PathBuf,
+
+    /// The folder that command keeps its files in
+    #[arg(long, value_name = "FOLDER", default_value = "data")]
+    data: PathBuf,
+
     #[command(flatten)]
     options: Options,
 }
@@ -62,21 +80,38 @@ fn shares(value: &str) -> Result<f64, String> {
         .ok_or_else(|| "use 5 shares or more".into())
 }
 
-/// Splitting dollars into pairs needs a transaction that this program does not make.
-fn choose(id: &str, real: bool) -> Result<Preset> {
+fn choose(id: &str) -> Result<Preset> {
     let Some(preset) = find(id) else {
         bail!("no strategy named {id}, see --list");
     };
-    if real && preset.split > 0.0 {
-        bail!("{id} splits dollars into pairs, which is only simulated: run it on paper");
-    }
     Ok(preset)
 }
 
-fn notes(preset: &Preset) -> Vec<String> {
+/// Splitting is part of a strategy, so it needs the relayer keys. Merging only gives the
+/// dollars back sooner, so without these keys the pairs are kept.
+fn needs_permit(preset: &Preset, has_keys: bool) -> bool {
+    preset.split > 0.0 || (preset.merge && has_keys)
+}
+
+/// What to know before the start with real money. `permit` says that a permit will be asked.
+fn notes(preset: &Preset, permit: bool) -> Vec<String> {
     let mut notes = vec!["winning shares are not redeemed by this program".to_string()];
-    if preset.merge {
-        notes.push("pairs are not merged with real money".into());
+    if preset.split > 0.0 {
+        notes.push(format!(
+            "{} dollars are split into pairs when a market opens, by the updown command, \
+             which asks you once more to allow it",
+            preset.split
+        ));
+    } else if preset.merge && permit {
+        notes.push(
+            "pairs are merged back into dollars by the updown command, which asks you once \
+             more to allow it"
+                .into(),
+        );
+    } else if preset.merge {
+        notes.push(format!(
+            "pairs are kept: set {RELAYER_KEY} and {RELAYER_ADDRESS} to merge them"
+        ));
     }
     notes
 }
@@ -90,25 +125,37 @@ async fn main() -> Result<()> {
         }
         return Ok(());
     }
-    let preset = choose(&args.strategy, args.options.real)?;
-    let strategy = Maker::new(preset, args.size, !args.options.real);
+    let preset = choose(&args.strategy)?;
+    // On paper the engine splits and merges by itself and no command is run.
+    let updown = Updown::new(args.updown, args.data, |name| std::env::var(name).ok());
+    let permit = args.options.real && needs_permit(&preset, updown.has_keys());
+    let pairs = permit.then(|| Box::new(updown) as Box<dyn Splitting>);
+    let strategy = Maker::new(preset, args.size, permit || !args.options.real);
     println!("{}: {}", preset.id, strategy.about().about);
     let asset = args.asset.clone();
+    let tape = Tape::create(args.tape.as_deref())?;
+    let books_tape = tape.clone();
     let bot = Bot {
         name: "maker",
         strategy,
         asset: args.asset,
         max_book_age_ms: MAX_BOOK_AGE_MS,
         tick: TICK,
-        notes: notes(&preset),
+        notes: notes(&preset, permit),
+        pairs,
         feeds: Box::new(move |endpoints, inputs| {
+            let inputs = tape.relay(inputs);
             oracle_feed(endpoints.live_data.clone(), asset.clone(), inputs.clone());
             if preset.binance_lead_bps > 0.0 {
                 binance_feed(endpoints.binance.clone(), asset, inputs);
+            } else if tape.is_on() {
+                // For the strategies of the replay that follow Binance, not for this bot.
+                binance_feed(endpoints.binance.clone(), asset, tape.only::<()>());
             }
         }),
-        books: Box::new(|endpoints, market, inputs| {
-            book_feed(endpoints.clob.clone(), market, inputs)
+        books: Box::new(move |endpoints, market, inputs| {
+            books_tape.market(market);
+            book_feed(endpoints.clob.clone(), market, books_tape.relay(inputs))
         }),
     };
     launch(bot, args.options).await
@@ -127,14 +174,41 @@ mod tests {
         );
         assert_eq!(args.size, 5.0);
         assert!(!args.options.real);
+        assert_eq!(args.tape, None);
         assert!(Args::try_parse_from(["updown-maker", "--size", "4"]).is_err());
     }
 
     #[test]
-    fn real_mode_refuses_to_split() {
-        assert!(choose("mix", true).is_err());
-        assert!(choose("mix", false).is_ok());
-        assert!(choose("duo", true).is_ok());
-        assert!(choose("nothing", false).is_err());
+    fn the_updown_command_and_its_folder_can_be_changed() {
+        let args = Args::try_parse_from(["updown-maker"]).unwrap();
+        assert_eq!((args.updown, args.data), ("updown".into(), "data".into()));
+        let args = Args::try_parse_from(["updown-maker", "--updown", "u", "--data", "d"]);
+        let args = args.unwrap();
+        assert_eq!((args.updown, args.data), ("u".into(), "d".into()));
+    }
+
+    #[test]
+    fn a_strategy_is_chosen_by_its_id() {
+        assert!(choose("mix").is_ok());
+        assert!(choose("nothing").is_err());
+    }
+
+    #[test]
+    fn pairs_are_merged_with_real_money_when_the_relayer_keys_are_set() {
+        let told = |id: &str, has_keys| {
+            let preset = find(id).unwrap();
+            let permit = needs_permit(&preset, has_keys);
+            (permit, notes(&preset, permit).join(" "))
+        };
+        for id in ["harvest", "harvest-avellaneda", "duo"] {
+            let (permit, said) = told(id, true);
+            assert!(permit && said.contains("merged back"), "{said}");
+            let (permit, said) = told(id, false);
+            assert!(!permit && said.contains("pairs are kept"), "{said}");
+        }
+        // Without the keys, a preset that splits asks for them and does not start.
+        let (permit, said) = told("mix", false);
+        assert!(permit && said.contains("20 dollars are split"), "{said}");
+        assert!(!told("skew", true).0);
     }
 }

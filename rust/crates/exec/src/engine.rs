@@ -18,7 +18,9 @@ use crate::desk::Desk;
 use crate::exchange::{Account, Cancelled, Exchange, News, Placed};
 use crate::gate::{Freshness, Gate, Intent, Kind, Size};
 use crate::strategy::{Input, Strategy, View, Wish};
+use pairing::{Changed, Pairing};
 
+mod pairing;
 mod state;
 mod stop;
 
@@ -45,6 +47,7 @@ pub enum Reply {
     Cancelled(Vec<String>, Result<Cancelled, String>),
     TokenCancelled(Result<(), String>),
     Account(i64, Result<Account, String>),
+    Changed(Changed),
 }
 
 pub struct Engine<S: Strategy, X: Exchange> {
@@ -57,6 +60,8 @@ pub struct Engine<S: Strategy, X: Exchange> {
     in_flight: usize,
     market: Option<Market>,
     books: [Book; 2],
+    /// Splits and merges with real money.
+    pairing: Pairing,
     /// Orders to send once the order they replace is gone, by side then direction.
     pending: [[Option<(i64, f64)>; 2]; 2],
     /// Age of each feed: when it last spoke.
@@ -97,6 +102,7 @@ impl<S: Strategy, X: Exchange> Engine<S, X> {
             in_flight: 0,
             market: None,
             books: Default::default(),
+            pairing: Pairing::default(),
             pending: Default::default(),
             seen: BTreeMap::new(),
             tokens: Vec::new(),
@@ -152,6 +158,10 @@ impl<S: Strategy, X: Exchange> Engine<S, X> {
         if self.halted.is_some() {
             return;
         }
+        let can_merge = self
+            .market
+            .as_ref()
+            .is_some_and(|m| self.can_merge(&m.slug, now_ms));
         let view = self.market.as_ref().map(|market| {
             let held = Side::BOTH.map(|side| {
                 self.desk
@@ -174,6 +184,7 @@ impl<S: Strategy, X: Exchange> Engine<S, X> {
                 held,
                 buying,
                 at_risk: self.desk.gate.at_risk(),
+                can_merge,
             }
         });
         let mut wishes = Vec::new();
@@ -207,6 +218,7 @@ impl<S: Strategy, X: Exchange> Engine<S, X> {
                 self.syncing = false;
                 self.account(asked_ms, answer, now_ms);
             }
+            Reply::Changed(changed) => self.changed(changed, now_ms),
         }
         self.send_pending(now_ms);
     }
@@ -487,10 +499,10 @@ impl<S: Strategy, X: Exchange> Engine<S, X> {
     }
 
     fn merge(&mut self, at_least: f64, now_ms: i64) {
-        let Some(market) = &self.market else { return };
         if !self.config.paper {
-            return;
+            return self.merge_real(at_least, now_ms);
         }
+        let Some(market) = &self.market else { return };
         let slug = market.slug.clone();
         let shares = Side::BOTH.map(|s| self.desk.gate.free_shares(market.token(s)));
         let pairs = shares[0].min(shares[1]);
@@ -503,7 +515,7 @@ impl<S: Strategy, X: Exchange> Engine<S, X> {
 
     fn split(&mut self, pairs: f64, now_ms: i64) {
         if !self.config.paper {
-            return;
+            return self.split_real(pairs, now_ms);
         }
         let size = Size::Shares(pairs);
         let buy = |side| self.intent(side, Action::Buy, Kind::Rest, 50, size);

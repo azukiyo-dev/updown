@@ -334,7 +334,7 @@ impl Gate {
         self.save();
     }
 
-    fn unlock(&mut self, token: &str, shares: f64) {
+    pub fn unlock(&mut self, token: &str, shares: f64) {
         if let Some(locked) = self.locked.get_mut(token) {
             *locked = (*locked - shares).max(0.0);
         }
@@ -423,6 +423,68 @@ impl Gate {
         self.bought(up, pairs, pairs * up.price(), 0.0, 0.0);
         self.bought(down, pairs, pairs * down.price(), 0.0, 0.0);
         Ok(())
+    }
+
+    /// Counts a split with real money before it is asked for, like an order.
+    pub fn begin_split(
+        &mut self,
+        market: &str,
+        ends: i64,
+        dollars: f64,
+        now_ms: i64,
+    ) -> Result<(), Refusal> {
+        self.roll(now_ms);
+        if self.stopped {
+            return Err(Refusal::Stopped);
+        }
+        if self.over_loss() {
+            return Err(Refusal::LossLimit);
+        }
+        self.check_money(market, dollars)?;
+        let before = self.ledger.clone();
+        let entry = self.ledger.markets.entry(market.to_string()).or_default();
+        entry.ends = ends;
+        entry.spent += dollars;
+        entry.split += dollars;
+        self.ledger.spent += dollars;
+        if !self.save() {
+            self.ledger = before;
+            return Err(Refusal::NotRecorded);
+        }
+        self.waiting += dollars;
+        self.largest_order = self.largest_order.max(dollars);
+        Ok(())
+    }
+
+    /// A split that did not happen counts nothing.
+    pub fn split_refused(&mut self, market: &str, dollars: f64) {
+        if let Some(m) = self.ledger.markets.get_mut(market) {
+            m.split = (m.split - dollars).max(0.0);
+        }
+        self.release(market, dollars, "", 0.0);
+    }
+
+    /// Records a split that happened, or may have. `asked` dollars were counted before it
+    /// left and stay spent, except what `done` left out. `up` and `down` are the shares the
+    /// account shows, at 50 cents each.
+    pub fn split_counted(&mut self, up: &Intent, down: &Intent, asked: f64, done: f64) {
+        let shares = [up, down].map(|intent| match intent.size {
+            Size::Shares(shares) => shares,
+            Size::Dollars(_) => 0.0,
+        });
+        let paid = [shares[0] * up.price(), shares[1] * down.price()];
+        let unused = (asked - done).max(0.0);
+        self.release(&up.market, unused, "", 0.0);
+        // What was paid for no share the account shows is not waiting any more.
+        self.waiting = (self.waiting - (done - paid[0] - paid[1])).max(0.0);
+        for (i, intent) in [up, down].into_iter().enumerate() {
+            self.bought(intent, shares[i], paid[i], 0.0, paid[i]);
+        }
+    }
+
+    /// Keeps shares out of the sale orders while they are being merged.
+    pub fn lock(&mut self, token: &str, shares: f64) {
+        *self.locked.entry(token.to_string()).or_default() += shares;
     }
 
     /// Turns pairs of Up and Down shares back into dollars. Returns the pairs merged.

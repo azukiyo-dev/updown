@@ -9,10 +9,11 @@ struct Table {
     market: Market,
     books: [Book; 2],
     held: [(f64, f64); 2],
+    can_merge: bool,
 }
 
 impl Table {
-    fn new(preset: &str, paper: bool) -> Table {
+    fn new(preset: &str, may_merge: bool) -> Table {
         let market = Market {
             slug: "m".into(),
             asset: "btc".into(),
@@ -26,10 +27,11 @@ impl Table {
         books[0].snapshot(&[(0.45, 50.0)], &[(0.49, 50.0)], EARLY);
         books[1].snapshot(&[(0.51, 50.0)], &[(0.55, 50.0)], EARLY);
         Table {
-            maker: Maker::new(find(preset).unwrap(), 5.0, paper),
+            maker: Maker::new(find(preset).unwrap(), 5.0, may_merge),
             market,
             books,
             held: [(0.0, 0.0); 2],
+            can_merge: true,
         }
     }
 
@@ -41,6 +43,7 @@ impl Table {
             held: self.held,
             buying: [false; 2],
             at_risk: 0.0,
+            can_merge: self.can_merge,
         };
         let mut wishes = Vec::new();
         self.maker
@@ -121,9 +124,9 @@ fn asks_are_offered_on_what_is_held() {
 }
 
 #[test]
-fn pairs_are_merged_only_in_a_simulation() {
-    for (paper, merged) in [(true, true), (false, false)] {
-        let mut table = Table::new("duo", paper);
+fn pairs_are_offered_when_they_may_not_be_merged() {
+    for (preset, merged) in [("duo", true), ("duo", false), ("mix", true)] {
+        let mut table = Table::new(preset, merged);
         table.held = [(7.0, 3.5), (6.0, 3.0)];
         let wishes = table.tick(EARLY);
         assert_eq!(wishes.contains(&Wish::Merge { at_least: 5.0 }), merged);
@@ -133,11 +136,22 @@ fn pairs_are_merged_only_in_a_simulation() {
 }
 
 #[test]
-fn a_new_market_splits_only_in_a_simulation() {
-    for (paper, expected) in [(true, vec![Wish::Split { pairs: 20.0 }]), (false, vec![])] {
-        let mut table = Table::new("mix", paper);
-        let market = table.market.clone();
-        assert_eq!(table.hears(Input::Market(market), EARLY), expected);
+fn pairs_that_cannot_be_merged_are_offered() {
+    let mut table = Table::new("mix", true);
+    table.held = [(7.0, 3.5), (6.0, 3.0)];
+    table.can_merge = false;
+    let wishes = table.tick(EARLY);
+    assert!(wishes.contains(&rest(Side::Up, Action::Sell, Some((52, 5.0)))));
+}
+
+#[test]
+fn a_new_market_splits_for_a_preset_that_splits() {
+    for may_merge in [true, false] {
+        for (preset, expected) in [("mix", vec![Wish::Split { pairs: 20.0 }]), ("duo", vec![])] {
+            let mut table = Table::new(preset, may_merge);
+            let market = table.market.clone();
+            assert_eq!(table.hears(Input::Market(market), EARLY), expected);
+        }
     }
 }
 

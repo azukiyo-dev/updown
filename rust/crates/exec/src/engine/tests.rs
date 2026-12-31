@@ -16,6 +16,8 @@ use crate::ledger::Ledger;
 use crate::runner::Running;
 use crate::strategy::About;
 
+mod pairs;
+
 /// Wishes repeated at every tick and every book message.
 #[derive(Default)]
 struct Plan {

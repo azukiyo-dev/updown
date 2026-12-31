@@ -12,6 +12,7 @@ use updown_core::{binance, clob, oracle};
 
 use crate::cli::Args;
 use crate::recorder::Recorder;
+use crate::session::Session;
 use crate::sim::{Engine, Input, Settings, TICK_MS};
 use crate::strategy;
 
@@ -34,7 +35,8 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     );
     println!("Writing to {}", recorder.dir().display());
     println!("Stop with Ctrl+C, or create a file named `stop` in that folder.");
-    let mut engine = Engine::new(settings, strategies);
+    let engine = Engine::new(settings, strategies);
+    let mut session = Session::new(engine, args.tape.as_deref())?;
 
     let (inputs, mut received) = unbounded_channel();
     let sender = inputs.clone();
@@ -66,16 +68,17 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     let reason = loop {
         tokio::select! {
             _ = &mut interrupt => break "Ctrl+C",
-            Some(input) = received.recv() => engine.handle(now_ms(), input),
-            _ = tick.tick() => engine.handle(now_ms(), Input::Tick),
+            Some(input) = received.recv() => session.handle(now_ms(), input),
+            _ = tick.tick() => session.handle(now_ms(), Input::Tick),
             _ = second.tick() => {
-                recorder.record(&mut engine, Status::Running, None);
+                session.flush();
+                recorder.record(&mut session.engine, Status::Running, None);
                 if recorder.stop_requested() {
                     break "stop file";
                 }
             }
             _ = results.tick() => {
-                let slugs = engine.awaiting_result();
+                let slugs = session.engine.awaiting_result();
                 let (client, gamma) = (client.clone(), endpoints.gamma.clone());
                 let sender = inputs.clone();
                 tokio::spawn(async move {
@@ -93,8 +96,8 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         }
     };
 
-    engine.stop(now_ms(), reason);
-    recorder.record(&mut engine, Status::Stopped, Some(reason));
+    session.stop(now_ms(), reason);
+    recorder.record(&mut session.engine, Status::Stopped, Some(reason));
     println!("Stopped ({reason}).");
     Ok(())
 }

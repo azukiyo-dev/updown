@@ -13,6 +13,7 @@ pub mod feeds;
 pub mod gate;
 pub mod keys;
 pub mod ledger;
+pub mod pairs;
 pub mod paper;
 pub mod real;
 pub mod runner;

@@ -20,11 +20,21 @@ impl Engine {
             return;
         };
         let seconds_left = live.seconds_left(self.now_ms);
+        let middle = live.middle_cents();
         for player in &mut self.players {
             for fill in player.orders.on_trade(side, cents, shares, taker, at_ms) {
                 let Some(booked) = book_fill(player, &fill, seconds_left) else {
                     continue;
                 };
+                if booked.kind == EventKind::Fill {
+                    if fill.action == Action::Buy {
+                        player.memory.bought(self.now_ms);
+                    }
+                    if let Some(middle) = middle.filter(|_| player.config.marks_toxicity) {
+                        let good_if_up = (fill.side == Side::Up) == (fill.action == Action::Buy);
+                        player.memory.traded(self.now_ms, good_if_up, middle);
+                    }
+                }
                 let mut line = order_event(
                     self.now_ms,
                     booked.kind,

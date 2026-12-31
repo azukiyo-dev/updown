@@ -13,6 +13,7 @@ pub mod oracle;
 pub mod prices;
 pub mod rules;
 pub mod runfiles;
+pub mod tape;
 mod types;
 pub mod ws;
 

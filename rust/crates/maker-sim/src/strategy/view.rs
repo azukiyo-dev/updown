@@ -3,6 +3,18 @@
 use updown_core::book::Book;
 use updown_core::Side;
 
+/// Middle of the best prices, leaning towards the side with fewer shares waiting.
+pub fn weighted_middle(book: &Book) -> Option<i64> {
+    let (bid, ask) = (book.best_bid_cents()?, book.best_ask_cents()?);
+    let (waiting_bid, waiting_ask) = (book.bid_size(bid), book.ask_size(ask));
+    let total = waiting_bid + waiting_ask;
+    if total <= 0.0 {
+        return Some((bid + ask) / 2);
+    }
+    let weighted = bid as f64 * waiting_ask + ask as f64 * waiting_bid;
+    Some((weighted / total).round() as i64)
+}
+
 /// Arrays go Up then Down.
 pub struct View<'a> {
     pub books: [&'a Book; 2],

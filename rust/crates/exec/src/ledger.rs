@@ -29,6 +29,9 @@ pub struct MarketLedger {
     pub spent: f64,
     pub paid: f64,
     pub received: f64,
+    /// Dollars split into pairs with real money, counted as soon as they are asked for.
+    #[serde(default)]
+    pub split: f64,
     /// By token.
     pub holdings: BTreeMap<String, Holding>,
 }

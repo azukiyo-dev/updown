@@ -95,6 +95,7 @@ impl Table {
             held: self.held,
             buying: self.buying,
             at_risk: 0.0,
+            can_merge: true,
         };
         let mut wishes = Vec::new();
         self.taker

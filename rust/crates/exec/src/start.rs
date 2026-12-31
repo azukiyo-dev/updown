@@ -21,6 +21,7 @@ use crate::feeds::{follow_markets, look_up_results, Inputs};
 use crate::gate::{Gate, Limits};
 use crate::keys::Keys;
 use crate::ledger::{day_of, Ledger};
+use crate::pairs::{Pairs, Splitting};
 use crate::paper::Paper;
 use crate::runner::{stop_signal, Outcome, Running};
 use crate::strategy::{Input, Strategy};
@@ -144,6 +145,8 @@ pub struct Bot<S: Strategy> {
     pub tick: Duration,
     /// Lines shown before the confirmation.
     pub notes: Vec<String>,
+    /// Splits and merges with real money, for a bot that does. Unused on paper.
+    pub pairs: Option<Box<dyn Splitting>>,
     /// Starts the feeds that run for the whole program.
     #[allow(clippy::type_complexity)]
     pub feeds: Box<dyn FnOnce(&Endpoints, Inputs<S::Extra>) + Send>,
@@ -203,13 +206,19 @@ pub async fn launch<S: Strategy>(bot: Bot<S>, options: Options) -> Result<()> {
             gate,
             config,
             Vec::new(),
+            None,
         )
         .await
     }
 }
 
-async fn real_run<S: Strategy>(bot: Bot<S>, options: Options) -> Result<()> {
+async fn real_run<S: Strategy>(mut bot: Bot<S>, options: Options) -> Result<()> {
     let keys = Keys::from_env()?;
+    // Before anything else: a program that could not split must not start.
+    let splitting = bot.pairs.take();
+    if let Some(splitting) = &splitting {
+        splitting.check(&keys)?;
+    }
     let wallet = wallet_id(real::wallet_address(&keys)?.expose());
     let dir = state_dir()?;
     let _lock = lock(&dir, bot.name, &wallet)?;
@@ -228,6 +237,9 @@ async fn real_run<S: Strategy>(bot: Bot<S>, options: Options) -> Result<()> {
         std::io::stdin().lock(),
         std::io::stdout(),
     )?;
+    let pairs = splitting
+        .map(|splitting| splitting.allow(&keys, limits))
+        .transpose()?;
 
     let rests = bot.strategy.rests();
     let exchange = Arc::new(real::connect(real::CLOB_URL, &keys, rests).await?);
@@ -261,13 +273,12 @@ async fn real_run<S: Strategy>(bot: Bot<S>, options: Options) -> Result<()> {
             inputs.send(Input::News(news)).is_ok()
         }));
     };
-    let mut bot = bot;
     let feeds = bot.feeds;
     bot.feeds = Box::new(move |endpoints, inputs| {
         account_feed(inputs.clone());
         feeds(endpoints, inputs);
     });
-    run(bot, options, exchange, gate, config, found).await
+    run(bot, options, exchange, gate, config, found, pairs).await
 }
 
 /// Cancels what an earlier run may have left in this market and reads what is held.
@@ -301,6 +312,7 @@ async fn run<S: Strategy, X: Exchange>(
     gate: Gate,
     config: Config,
     found: Vec<(String, f64)>,
+    pairs: Option<Arc<dyn Pairs>>,
 ) -> Result<()> {
     let endpoints = options.endpoints();
     let client = http_client()?;
@@ -312,6 +324,9 @@ async fn run<S: Strategy, X: Exchange>(
     let (mut engine, replies) = Engine::new(bot.strategy, exchange, gate, config, now_ms());
     for (token, shares) in found {
         engine.found(token, shares);
+    }
+    if let Some(pairs) = pairs {
+        engine.set_pairs(pairs);
     }
     let (inputs, received) = unbounded_channel();
     let (lookups, wanted) = unbounded_channel();

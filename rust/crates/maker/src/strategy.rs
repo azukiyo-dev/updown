@@ -24,8 +24,8 @@ pub struct Maker {
     preset: Preset,
     /// Shares of one bid or ask.
     size: f64,
-    /// Merging and splitting are only simulated.
-    paper: bool,
+    /// Pairs can be merged: always on paper, only with a permit when the money is real.
+    may_merge: bool,
     prices: Prices,
     /// Price to beat of the market, fixed when it opens.
     strike: Option<f64>,
@@ -39,11 +39,11 @@ pub struct Maker {
 }
 
 impl Maker {
-    pub fn new(preset: Preset, size: f64, paper: bool) -> Maker {
+    pub fn new(preset: Preset, size: f64, may_merge: bool) -> Maker {
         Maker {
             preset,
             size,
-            paper,
+            may_merge,
             prices: Prices::default(),
             strike: None,
             samples: VecDeque::new(),
@@ -55,7 +55,7 @@ impl Maker {
     }
 
     fn merges(&self) -> bool {
-        self.preset.merge && self.paper
+        self.preset.merge && self.may_merge
     }
 
     fn oracle(&mut self, message: &OracleMessage, now_ms: i64, wishes: &mut Vec<Wish>) {
@@ -84,7 +84,7 @@ impl Maker {
         self.blocked_until = [0; 2];
         self.last_micro = 0;
         self.next_clock_ms = 0;
-        if self.preset.split > 0.0 && self.paper {
+        if self.preset.split > 0.0 {
             wishes.push(Wish::Split {
                 pairs: self.preset.split,
             });
@@ -240,7 +240,8 @@ impl Maker {
         wishes: &mut Vec<Wish>,
     ) {
         // Shares about to be merged are not offered.
-        let merging = self.merges() && view.held[0].0.min(view.held[1].0) >= MERGE_PAIRS;
+        let pairs = view.held[0].0.min(view.held[1].0);
+        let merging = self.merges() && view.can_merge && pairs >= MERGE_PAIRS;
         for side in Side::BOTH {
             let (held, cost) = view.held[side.index()];
             let shares = self.size.min(held.floor());

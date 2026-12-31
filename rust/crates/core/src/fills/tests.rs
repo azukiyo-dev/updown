@@ -133,3 +133,59 @@ fn an_order_to_sell_under_the_best_bid_is_refused() {
         1
     );
 }
+
+fn with(model: Model, shown: f64) -> Orders {
+    let mut orders = Orders::with_model(model);
+    orders.place(Side::Up, Action::Buy, 40, 5.0, shown, 0);
+    orders
+}
+
+#[test]
+fn the_delays_can_be_changed() {
+    let slow = Model {
+        send_ms: 500,
+        live_ms: 0,
+        cancel_ms: 100,
+        ..Model::default()
+    };
+    let mut orders = with(slow, 0.0);
+    assert!(sell_up(&mut orders, 39, 100.0, 499).is_empty());
+    let cancelled = orders.cancel(500, |_| true);
+    assert_eq!(cancelled.len(), 1);
+    assert_eq!(filled(&sell_up(&mut orders, 39, 1.0, 1099)), 1.0);
+    assert!(sell_up(&mut orders, 39, 1.0, 1100).is_empty());
+}
+
+#[test]
+fn the_queue_in_front_can_be_made_longer_or_shorter() {
+    let half = Model {
+        queue_factor: 0.5,
+        ..Model::default()
+    };
+    let mut orders = with(half, 12.0);
+    assert_eq!(filled(&sell_up(&mut orders, 40, 8.0, LIVE)), 2.0);
+    let mut orders = with(half, 100.0);
+    orders.shorten_queue(Side::Up, Action::Buy, 40, 10.0);
+    assert_eq!(filled(&sell_up(&mut orders, 40, 8.0, LIVE)), 3.0);
+}
+
+#[test]
+fn a_new_price_can_have_another_queue() {
+    let empty = Model {
+        new_level_queue: 0.0,
+        ..Model::default()
+    };
+    let mut orders = with(empty, 0.0);
+    assert_eq!(filled(&sell_up(&mut orders, 40, 3.0, LIVE)), 3.0);
+}
+
+#[test]
+fn fills_can_be_limited_to_trades_through_the_price() {
+    let strict = Model {
+        fills_at_price: false,
+        ..Model::default()
+    };
+    let mut orders = with(strict, 0.0);
+    assert!(sell_up(&mut orders, 40, 1000.0, LIVE).is_empty());
+    assert_eq!(filled(&sell_up(&mut orders, 39, 1000.0, LIVE)), 5.0);
+}

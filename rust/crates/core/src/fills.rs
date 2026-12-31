@@ -12,6 +12,32 @@ pub const CANCEL_MS: i64 = 200;
 /// At a price where nobody waited, this many shares are assumed to arrive before ours.
 pub const NEW_LEVEL_QUEUE: f64 = 20.0;
 
+/// How orders are assumed to be filled. The default is what the constants above say.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Model {
+    pub send_ms: i64,
+    pub live_ms: i64,
+    pub cancel_ms: i64,
+    pub new_level_queue: f64,
+    /// The shares shown in front of an order are multiplied by this.
+    pub queue_factor: f64,
+    /// False: an order is only filled when a trade goes through its price.
+    pub fills_at_price: bool,
+}
+
+impl Default for Model {
+    fn default() -> Self {
+        Model {
+            send_ms: SEND_MS,
+            live_ms: LIVE_MS,
+            cancel_ms: CANCEL_MS,
+            new_level_queue: NEW_LEVEL_QUEUE,
+            queue_factor: 1.0,
+            fills_at_price: true,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Order {
     pub side: Side,
@@ -51,9 +77,17 @@ pub struct Fill {
 #[derive(Default)]
 pub struct Orders {
     list: Vec<Order>,
+    model: Model,
 }
 
 impl Orders {
+    pub fn with_model(model: Model) -> Orders {
+        Orders {
+            list: Vec::new(),
+            model,
+        }
+    }
+
     /// `shown` is the size already waiting at this price.
     pub fn place(
         &mut self,
@@ -70,9 +104,9 @@ impl Orders {
             cents,
             shares,
             filled: 0.0,
-            ahead: shown,
+            ahead: shown * self.model.queue_factor,
             decided_ms: now_ms,
-            live_ms: now_ms + SEND_MS + LIVE_MS,
+            live_ms: now_ms + self.model.send_ms + self.model.live_ms,
             new_level: shown <= 0.0,
             checked: false,
             cancel_ms: None,
@@ -87,9 +121,10 @@ impl Orders {
     /// Asks to cancel the orders that `pick` chooses. Returns them.
     pub fn cancel(&mut self, now_ms: i64, pick: impl Fn(&Order) -> bool) -> Vec<Order> {
         let mut cancelled = Vec::new();
+        let effective_ms = now_ms + self.model.send_ms + self.model.cancel_ms;
         for order in &mut self.list {
             if !order.is_cancelled() && pick(order) {
-                order.cancel_ms = Some(now_ms + SEND_MS + CANCEL_MS);
+                order.cancel_ms = Some(effective_ms);
                 cancelled.push(order.clone());
             }
         }
@@ -135,6 +170,7 @@ impl Orders {
 
     /// The level now shows `shown` shares, so no more than that can be in front.
     pub fn shorten_queue(&mut self, side: Side, action: Action, cents: i64, shown: f64) {
+        let shown = shown * self.model.queue_factor;
         for order in &mut self.list {
             if order.side == side && order.action == action && order.cents == cents {
                 order.ahead = order.ahead.min(shown.max(0.0));
@@ -155,6 +191,7 @@ impl Orders {
         at_ms: i64,
     ) -> Vec<Fill> {
         let mut fills = Vec::new();
+        let model = self.model;
         for (side, cents, taker) in [
             (side, cents, taker),
             (side.other(), 100 - cents, taker.other()),
@@ -176,11 +213,11 @@ impl Orders {
                 };
                 let got = if traded_through {
                     shares.min(order.left())
-                } else if order.cents == cents {
+                } else if order.cents == cents && model.fills_at_price {
                     let beyond_queue = (shares - order.ahead).max(0.0);
                     order.ahead = (order.ahead - shares).max(0.0);
                     let hidden = if order.new_level {
-                        NEW_LEVEL_QUEUE
+                        model.new_level_queue
                     } else {
                         0.0
                     };

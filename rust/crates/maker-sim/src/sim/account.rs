@@ -3,7 +3,7 @@
 use updown_core::rules::maker_rebate;
 use updown_core::Side;
 
-const CURVE_POINTS: usize = 300;
+pub(crate) const CURVE_POINTS: usize = 300;
 
 /// One purchase, remembered for the strategies that learn from results.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -21,6 +21,9 @@ pub struct Hand {
     pub cost: [f64; 2],
     pub profit: f64,
     pub bought: Vec<Bought>,
+    /// Shares sold in this market, and what they were sold for.
+    pub sold: [f64; 2],
+    pub received: [f64; 2],
     /// True once it traded or split in this market.
     pub used: bool,
 }
@@ -112,7 +115,10 @@ impl Account {
         if sold < 0.001 {
             return None;
         }
-        let received = cents as f64 / 100.0 * sold - fee;
+        let price = cents as f64 / 100.0;
+        hand.sold[side.index()] += sold;
+        hand.received[side.index()] += price * sold;
+        let received = price * sold - fee;
         let profit = received - hand.take(side, sold);
         self.cash += received;
         self.fees += fee.max(0.0);

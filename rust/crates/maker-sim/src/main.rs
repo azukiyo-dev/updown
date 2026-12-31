@@ -1,16 +1,30 @@
 use clap::Parser;
-use updown_maker_sim::cli::Args;
-use updown_maker_sim::{live, strategy};
+use updown_core::clock::now_ms;
+use updown_maker_sim::cli::{Args, Command, StatsArgs};
+use updown_maker_sim::{listing, live, replay, stats};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let args = Args::parse();
-    if args.list {
-        for strategy in strategy::all() {
-            let about = strategy.about();
-            println!("{:<16} {}: {}", about.id, about.name, about.text);
+    let mut args = Args::parse();
+    match args.command.take() {
+        Some(Command::Stats(args)) => print_stats(args),
+        Some(Command::Replay(args)) => {
+            print!("{}", replay::run(&args)?);
+            Ok(())
         }
-        return Ok(());
+        None if args.list => {
+            print!("{}", listing::list());
+            Ok(())
+        }
+        None => live::run(args).await,
     }
-    live::run(args).await
+}
+
+fn print_stats(args: StatsArgs) -> anyhow::Result<()> {
+    let folder = args
+        .folder
+        .or_else(|| stats::latest(&args.runs_dir))
+        .ok_or_else(|| anyhow::anyhow!("no run found in {}", args.runs_dir.display()))?;
+    print!("{}", stats::report(&folder, now_ms())?);
+    Ok(())
 }

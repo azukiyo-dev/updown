@@ -55,6 +55,7 @@ async fn main() -> Result<()> {
         max_book_age_ms: MAX_BOOK_AGE_MS,
         tick: TICK,
         notes: vec!["winning shares are not redeemed by this program".into()],
+        pairs: None,
         feeds: Box::new(move |endpoints, inputs| {
             oracle_feed(endpoints.live_data.clone(), "btc".into(), inputs.clone());
             feeds::futures(&futures, inputs.clone());

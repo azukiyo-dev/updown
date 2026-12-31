@@ -24,6 +24,7 @@ impl<S: Strategy, X: Exchange> Engine<S, X> {
         self.desk.gate.stop();
         self.halted.get_or_insert("stopped");
         self.pending = Default::default();
+        self.drop_wanted_split();
 
         let (started, started_ms) = (Instant::now(), now_ms());
         let now = || started_ms + started.elapsed().as_millis() as i64;
@@ -45,6 +46,7 @@ impl<S: Strategy, X: Exchange> Engine<S, X> {
             sure &= self.cancel_markets().await;
         }
         self.last_look(now()).await;
+        self.note_unfinished(now());
         self.desk.gate.save();
         sure
     }

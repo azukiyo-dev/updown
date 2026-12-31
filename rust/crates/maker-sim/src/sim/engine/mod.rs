@@ -1,15 +1,23 @@
 //! Takes the inputs one by one and runs every strategy, each with its own money.
 
 mod books;
+mod memory;
 mod moves;
 mod open_market;
 mod quoting;
 mod report;
 mod settle;
+mod signals;
 mod trades;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod variant_tests;
+
+pub(crate) use books::mirrored_levels;
+pub(crate) use quoting::shown;
+pub use report::curve_points;
 
 use std::collections::BTreeMap;
 use std::mem;
@@ -20,8 +28,9 @@ use updown_core::prices::Prices;
 use updown_core::runfiles::{round, Event, EventKind, MarketState};
 use updown_core::{Action, Side};
 
+use self::memory::Memory;
 use self::open_market::OpenMarket;
-use super::{Account, Hand, Input, Order, Orders};
+use super::{Account, Hand, Input, Model, Order, Orders};
 use crate::strategy::{About, Config, Strategy};
 
 /// A market is over for the simulator this many seconds before its end.
@@ -50,6 +59,9 @@ struct Player {
     split_done: bool,
     /// Running short of money is written once per market, not at every trade.
     said_short: bool,
+    memory: Memory,
+    /// The side a Binance move is about to take the orders off.
+    pulled: Option<Side>,
 }
 
 pub struct Engine {
@@ -64,6 +76,11 @@ pub struct Engine {
     events: Vec<Event>,
     now_ms: i64,
     feed_ms: BTreeMap<&'static str, i64>,
+    /// How far the oracle is from Binance, in dollars.
+    basis: Option<f64>,
+    model: Model,
+    /// Whether an order that would trade on arrival is refused.
+    refuses_crossing: bool,
 }
 
 /// An event about one strategy in one market.
@@ -109,6 +126,8 @@ impl Engine {
                 taken: [false; 2],
                 split_done: false,
                 said_short: false,
+                memory: Memory::default(),
+                pulled: None,
                 strategy,
             })
             .collect();
@@ -122,7 +141,25 @@ impl Engine {
             events: Vec::new(),
             now_ms: 0,
             feed_ms: BTreeMap::new(),
+            basis: None,
+            model: Model::default(),
+            refuses_crossing: true,
         }
+    }
+
+    /// The same with other assumptions about fills. To call before the first input.
+    pub fn with_model(mut self, model: Model) -> Engine {
+        self.model = model;
+        for player in &mut self.players {
+            player.orders = Orders::with_model(model);
+        }
+        self
+    }
+
+    /// Lets an order that would trade on arrival wait anyway.
+    pub fn without_refusal(mut self) -> Engine {
+        self.refuses_crossing = false;
+        self
     }
 
     pub fn handle(&mut self, now_ms: i64, input: Input) {
@@ -184,6 +221,7 @@ impl Engine {
             player.taken = [false; 2];
             player.split_done = false;
             player.said_short = false;
+            player.memory.new_market();
         }
         self.followed = Some(MarketState {
             slug: live.market.slug.clone(),

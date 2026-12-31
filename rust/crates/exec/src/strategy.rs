@@ -49,9 +49,10 @@ pub enum Wish {
     },
     /// Cancel every waiting order.
     PullAll,
-    /// Turn pairs of Up and Down shares back into dollars. Simulated only.
+    /// Turn pairs of Up and Down shares back into dollars. With real money, only a bot
+    /// that brought `Pairs` does it.
     Merge { at_least: f64 },
-    /// Turn dollars into pairs of Up and Down shares. Simulated only.
+    /// Turn dollars into pairs of Up and Down shares. The same holds.
     Split { pairs: f64 },
 }
 
@@ -67,6 +68,8 @@ pub struct View<'a> {
     pub buying: [bool; 2],
     /// Dollars in shares held and in waiting purchases, all markets together.
     pub at_risk: f64,
+    /// False when a merge wished now would not be done.
+    pub can_merge: bool,
 }
 
 impl View<'_> {

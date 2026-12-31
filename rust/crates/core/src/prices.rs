@@ -84,6 +84,17 @@ impl Prices {
         self.noise
     }
 
+    /// Last Binance price.
+    pub fn binance_last(&self) -> Option<f64> {
+        self.binance.back().map(|&(_, price)| price)
+    }
+
+    /// The Binance price as it was known at `time_ms`, within the few seconds kept.
+    pub fn binance_at(&self, time_ms: i64) -> Option<f64> {
+        let after = self.binance.partition_point(|&(at, _)| at <= time_ms);
+        after.checked_sub(1).map(|i| self.binance[i].1)
+    }
+
     /// Move of the Binance price over the last `window_ms`, in basis points.
     pub fn binance_move(&self, window_ms: i64) -> f64 {
         let Some(&(now, price)) = self.binance.back() else {
@@ -187,6 +198,18 @@ mod tests {
         prices.add_oracle(298_000, 4.0);
         prices.add_oracle(299_000, 9.0);
         assert_eq!(prices.window_mean(300_000), Some(3.0));
+    }
+
+    #[test]
+    fn binance_prices_can_be_read_back() {
+        let mut prices = Prices::default();
+        assert_eq!(prices.binance_last(), None);
+        prices.add_binance(1000, 10.0);
+        prices.add_binance(2000, 11.0);
+        assert_eq!(prices.binance_last(), Some(11.0));
+        assert_eq!(prices.binance_at(1999), Some(10.0));
+        assert_eq!(prices.binance_at(2000), Some(11.0));
+        assert_eq!(prices.binance_at(999), None);
     }
 
     #[test]

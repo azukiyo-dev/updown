@@ -12,17 +12,17 @@ const START: i64 = 1_800_000_000;
 const SLUG: &str = "btc-updown-5m-1800000000";
 
 /// A time this many seconds after the start, in milliseconds.
-fn at(seconds: i64) -> i64 {
+pub(super) fn at(seconds: i64) -> i64 {
     (START + seconds) * 1000
 }
 
-struct Game {
-    engine: Engine,
-    now: i64,
+pub(super) struct Game {
+    pub(super) engine: Engine,
+    pub(super) now: i64,
 }
 
 impl Game {
-    fn new(id: &str) -> Game {
+    pub(super) fn new(id: &str) -> Game {
         let settings = Settings {
             asset: "btc".into(),
             minutes: 5,
@@ -46,17 +46,17 @@ impl Game {
         game
     }
 
-    fn send(&mut self, input: Input) {
+    pub(super) fn send(&mut self, input: Input) {
         self.engine.handle(self.now, input);
     }
 
-    fn wait_until(&mut self, now: i64) {
+    pub(super) fn wait_until(&mut self, now: i64) {
         self.now = now;
         self.send(Input::Tick);
     }
 
     /// One level of 10 shares on each side of one token, in cents.
-    fn book(&mut self, token: &str, bid: i64, ask: i64) {
+    pub(super) fn book(&mut self, token: &str, bid: i64, ask: i64) {
         self.send(Input::Book(ClobMessage::Snapshot {
             token: token.into(),
             bids: vec![(bid as f64 / 100.0, 10.0)],
@@ -64,12 +64,12 @@ impl Game {
         }));
     }
 
-    fn books(&mut self, up: (i64, i64), down: (i64, i64)) {
+    pub(super) fn books(&mut self, up: (i64, i64), down: (i64, i64)) {
         self.book("up", up.0, up.1);
         self.book("down", down.0, down.1);
     }
 
-    fn trade(&mut self, token: &str, cents: i64, shares: f64, taker: Action) {
+    pub(super) fn trade(&mut self, token: &str, cents: i64, shares: f64, taker: Action) {
         self.send(Input::Book(ClobMessage::Trade {
             token: token.into(),
             price: cents as f64 / 100.0,
@@ -80,19 +80,19 @@ impl Game {
     }
 
     /// Fills the waiting bid on `token` by trading under it.
-    fn sold_into(&mut self, token: &str, cents: i64) {
+    pub(super) fn sold_into(&mut self, token: &str, cents: i64) {
         self.now += 200;
         self.trade(token, cents - 1, 5.0, Action::Sell);
     }
 
-    fn average(&mut self, seconds: i64, value: f64) {
+    pub(super) fn average(&mut self, seconds: i64, value: f64) {
         self.send(Input::Oracle(OracleMessage::Average {
             time_ms: at(seconds),
             value,
         }));
     }
 
-    fn oracle(&mut self, value: f64) {
+    pub(super) fn oracle(&mut self, value: f64) {
         self.send(Input::Oracle(OracleMessage::Price {
             time_ms: self.now,
             value,
@@ -110,7 +110,7 @@ impl Game {
         self.engine.account(id).unwrap()
     }
 
-    fn resting(&self, id: &str) -> Vec<(Side, Action, i64)> {
+    pub(super) fn resting(&self, id: &str) -> Vec<(Side, Action, i64)> {
         let orders = self.engine.orders(id).unwrap();
         orders
             .resting()
@@ -118,7 +118,7 @@ impl Game {
             .collect()
     }
 
-    fn events(&mut self, kind: EventKind) -> Vec<Event> {
+    pub(super) fn events(&mut self, kind: EventKind) -> Vec<Event> {
         let events = self.engine.take_events();
         events.into_iter().filter(|e| e.kind == kind).collect()
     }

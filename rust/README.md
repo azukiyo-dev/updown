@@ -4,8 +4,8 @@ A workspace for the "Up or Down" markets of Polymarket.
 
 | Crate | What it is |
 |---|---|
-| `crates/core` | Shared code: finding the current market, the order book, the oracle and Binance prices, a fair price model, fees, and the files a program writes. It signs nothing and holds no key. |
-| `crates/maker-sim` | `updown-maker-sim`, which tries market making strategies on live markets. It never sends an order. |
+| `crates/core` | Shared code: finding the current market, the order book, the oracle and Binance prices, a fair price model, fees, fills, tapes, and the files a program writes. It signs nothing and holds no key. |
+| `crates/maker-sim` | `updown-maker-sim`, which tries market making strategies on live or recorded markets. It never sends an order. |
 | `crates/exec` | What the two bots share: limits, orders, the day's spending, keys, and the real and the simulated exchange. |
 | `crates/maker` | `updown-maker`, a market maker. |
 | `crates/taker` | `updown-taker`, a fast bot that buys after a sharp move of the Binance price. |
@@ -27,11 +27,12 @@ cargo build --release --manifest-path rust/Cargo.toml
 |---|---|---|
 | `--asset` | asset of the markets: `btc`, `eth`, `sol`, `xrp`... | `btc` |
 | `--minutes` | length of the markets, 5 or 15 | `5` |
-| `--strategies` | ids separated by commas | all |
+| `--strategies` | ids, family names or `all`, separated by commas | the 13 standard ones |
 | `--runs-dir` | where the runs are written | `data/runs` |
 | `--cash` | money each strategy starts with, in dollars | `300` |
 | `--log-orders` | also write an event for each order and cancellation | off |
-| `--list` | show the strategies | |
+| `--list` | show the strategies by family | |
+| `--tape <file>` | also write what the feeds send, to replay it later | off |
 
 Each run writes `state.json` and `events.jsonl` in `data/runs/maker-sim/<start time>/`, as
 described in [`docs/bot-files.md`](../docs/bot-files.md). Stop it with Ctrl+C, or create a
@@ -43,7 +44,35 @@ The web page of updown can also start the simulator once it is built.
 The simulator does not keep anything from one run to the next. A market that has no result
 yet when you stop stays unsettled.
 
+## Ranking and replay
+
+| Command | What it does |
+|---|---|
+| `updown-maker-sim stats [folder]` | ranks the strategies of a run, family by family. Without a folder, the newest run of `--runs-dir`. |
+| `updown-maker-sim replay <tape>` | plays a tape again through the simulator, as fast as it can, and ranks the strategies |
+
+A tape is a file of JSON lines with the public data a program received: markets, books,
+trades, oracle and Binance prices. It holds no key and no address. `updown-maker-sim` and
+`updown-maker` write one with `--tape`.
+
+| Replay flag | Meaning | Default |
+|---|---|---|
+| `--journal` | `events.jsonl` of an `updown-maker` run: places its orders on the books of the tape and compares the fills | off |
+| `--strategies` | as for a live run, not with `--journal` | standard |
+| `--cash`, `--log-orders` | as for a live run | `300`, off |
+| `--runs-dir` | where the replay writes its files | `data/replays` |
+| `--taker-side` | who took in each trade: `recorded`, or `book` to work it out from the best ask | `recorded` |
+| `--trade-time` | `exchange` or `arrival` | `exchange` |
+| `--queue-factor` | multiplies the shares shown in front of an order | `1` |
+| `--new-queue` | shares assumed at a price where nobody waited | `20` |
+| `--send-ms`, `--live-ms`, `--cancel-ms` | delays | `50`, `80`, `200` |
+| `--no-queue-fills` | fill only when a trade goes through the price | off |
+| `--no-refusal` | keep orders that would take on arrival | off |
+| `--shift-ms`, `--cancel-shift-ms` | read the journal's orders and cancels later, with `--journal` | `0` |
+
 ## Strategies of the simulator
+
+The 13 standard strategies run by default.
 
 Each strategy has its own money and sees the whole book, as if it were alone. Orders are
 5 shares. Unless said otherwise, a strategy quotes again when the book changes and every
@@ -67,6 +96,25 @@ second, and cancels everything in the last 12 seconds of a market.
 
 Splits are only made in the first minute of a market, with what money is left, and not
 under 10 dollars.
+
+The other strategies are in families. `--list` shows them.
+
+| Family | Count | What it tries |
+|---|---|---|
+| `core` | 25 | five ways to price, each with different times to quote again |
+| `reference` | 4 | the inventory style with one thing changed |
+| `timing` | 17 | when to quote, and what changes late in a market |
+| `depth` | 11 | how far from the best bid, and how often |
+| `limits` | 22 | what bounds the bids |
+| `exits` | 4 | selling a large excess at once near the end |
+| `fair-price` | 21 | prices worked out from the oracle |
+| `favorites` | 36 | bids on one side only |
+| `sales` | 7 | splitting dollars into pairs and only selling |
+| `zones` | 10 | bids allowed only at some prices |
+| `learned` | 8 | stopping where buying has lost money |
+| `ladders` | 28 | several bids, a pace, a size or a direction |
+| `binance` | 55 | reacting to Binance moves, or reading its price ahead of the oracle |
+| `pair-seller` | 111 | selling both sides of split pairs, with guards and price floors |
 
 ## How orders are filled
 
@@ -210,8 +258,39 @@ Know this before you start:
   for any reason, the exchange cancels the open orders of the account.
 - The program does not redeem the winning shares. If Polymarket has not paid them, do it on
   the site.
-- Splitting and merging are only simulated. With real money the maker keeps its pairs, and
-  the `mix` strategy is refused.
+- `mix` splits and merges with real money. `harvest`, `harvest-avellaneda` and `duo` merge
+  too when the relayer keys are set, and keep their pairs otherwise. See below.
+
+### Split and merge with real money
+
+The maker signs neither. It runs the `updown` command of the Python package
+(`pip install ".[real]"`), which needs an account opened with an email
+(`UPDOWN_SIGNATURE` `deposit`) and the relayer keys of Polymarket in `UPDOWN_RELAYER_KEY`
+and `UPDOWN_RELAYER_ADDRESS`.
+
+| Flag of the maker | Meaning | Default |
+|---|---|---|
+| `--updown` | path of the `updown` command | `updown` |
+| `--data` | folder where that command keeps its files | `data` |
+
+- The maker refuses to start, before it asks anything, if the command is missing or too old,
+  or if `mix` is chosen and the keys above are not set.
+- After you typed the phrase of the maker, `updown permit` asks for it once more. It allows
+  splits up to your `--max-day` for 12 hours. Its token stays in memory.
+- With `mix`, 20 dollars are split when a market opens, once per market, also after a
+  restart. As on paper, 5 pairs or more are merged back at the next quote, the split ones
+  too.
+- A split counts in the four limits before it leaves, like an order: `--max-order` must be
+  20 or more. A merge gives the dollars back, but does not lower what was spent. So `mix`
+  uses 20 dollars of `--max-day` in each market.
+- One split or merge is made at a time, in 2 minutes at most, without holding up the quotes.
+  The shares are counted after a look at the account.
+- A refusal counts nothing. A refused merge is asked again after 30 seconds.
+- Without a clear answer, a split counts as spent, and nothing more is split or merged in
+  that market. Nothing is sent a second time.
+- When the permit ends, splits and merges are refused until you start the maker again.
+- Give each maker its own `--data` folder: a new permit replaces the one before. While
+  `updown trade --real` or `updown closing --real` uses the folder, they are refused.
 
 ### Strategies of the maker
 
@@ -224,6 +303,7 @@ Know this before you start:
 | `--strategy` | id of the table below | `spread-3` |
 | `--asset` | `btc`, `eth`, `sol`, `xrp`... The oracle and Binance prices follow it | `btc` |
 | `--size` | shares of one order, 5 at least | `5` |
+| `--tape <file>` | also write what the public feeds send, for `updown-maker-sim replay` | off |
 
 Unless the table says otherwise, a strategy bids at the best bid on Up and on Down when the
 spread is 2 cents or more, stops buying a side that is 15 shares ahead, pays 97 cents at

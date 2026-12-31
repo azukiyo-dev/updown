@@ -7,6 +7,17 @@ use updown_core::{Action, Side};
 
 use super::{order_event, quoting, terms, Engine};
 
+/// The two levels that a change of one level touches: a bid of one token is also an ask of
+/// the other one, at the mirrored price.
+pub(crate) fn mirrored_levels(side: Side, action: Action, cents: i64) -> [(Action, Side, i64); 2] {
+    let mirror = (side.other(), 100 - cents);
+    let (bid, ask) = match action {
+        Action::Buy => ((side, cents), mirror),
+        Action::Sell => (mirror, (side, cents)),
+    };
+    [(Action::Buy, bid.0, bid.1), (Action::Sell, ask.0, ask.1)]
+}
+
 impl Engine {
     pub(super) fn on_book(&mut self, message: ClobMessage) {
         self.feed_ms.insert("book", self.now_ms);
@@ -38,14 +49,7 @@ impl Engine {
                     return;
                 };
                 live.books[side.index()].change(action, price, shares, now_ms);
-                let cents = to_cents(price);
-                // A level of one token is also a level of the other one, mirrored.
-                let mirror = (side.other(), 100 - cents);
-                let (bid, ask) = match action {
-                    Action::Buy => ((side, cents), mirror),
-                    Action::Sell => (mirror, (side, cents)),
-                };
-                for (action, (side, cents)) in [(Action::Buy, bid), (Action::Sell, ask)] {
+                for (action, side, cents) in mirrored_levels(side, action, to_cents(price)) {
                     let shown = quoting::shown(&live.books, side, action, cents);
                     for player in &mut self.players {
                         player.orders.shorten_queue(side, action, cents, shown);
@@ -68,8 +72,11 @@ impl Engine {
             }
             ClobMessage::Lost => return,
         }
-        self.refuse_crossing();
-        self.requote_where(|p| p.config.on_book_change);
+        let price_moved = live.note_top(now_ms);
+        if self.refuses_crossing {
+            self.refuse_crossing();
+        }
+        self.requote_where(|p| p.config.on_book_change || (p.config.on_price_move && price_moved));
     }
 
     fn refuse_crossing(&mut self) {

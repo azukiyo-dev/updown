@@ -1,6 +1,7 @@
 //! What a strategy is, and the list of them. Each one lives in its own file.
 
 mod avellaneda;
+mod catalog;
 mod common;
 mod fair_quotes;
 mod follow_binance;
@@ -9,17 +10,23 @@ mod late_favorite;
 mod learned_zones;
 mod micro_price;
 mod pair_with_asks;
+pub mod presets;
 mod sell_inventory;
+mod signals;
 mod split_and_quote;
 mod split_pairs;
 mod taker_exit;
 mod two_sided;
+pub mod variant;
 mod view;
+mod zones;
 
 #[cfg(test)]
 mod tests;
 
-pub use view::View;
+pub use catalog::{families, select};
+pub use signals::Signals;
+pub use view::{weighted_middle, View};
 
 use serde_json::Value;
 use updown_core::runfiles::StrategyKind;
@@ -53,6 +60,20 @@ pub struct Config {
     /// Cancels the orders on the losing side when Binance moves this much in 2 seconds, in
     /// basis points. 0 means never.
     pub cancel_on_binance_bps: f64,
+    /// Also quotes again when the weighted middle price of Up moves by a cent.
+    pub on_price_move: bool,
+    /// How far back a Binance move is measured.
+    pub binance_window_ms: i64,
+    /// How long a side stays without orders after a Binance move.
+    pub binance_block_ms: i64,
+    /// A Binance move cancels the winning side, the one at risk for asks.
+    pub binance_cancels_winning_side: bool,
+    /// An order this many cents from the wanted price at most keeps its place.
+    pub keep_within_cents: i64,
+    /// A change of price must be wanted this long before it is made.
+    pub change_after_ms: i64,
+    /// Needs to know how far the price moved after its trades.
+    pub marks_toxicity: bool,
 }
 
 impl Default for Config {
@@ -64,6 +85,13 @@ impl Default for Config {
             split_pairs: 0.0,
             cancel_on_oracle_move: false,
             cancel_on_binance_bps: 0.0,
+            on_price_move: false,
+            binance_window_ms: 2000,
+            binance_block_ms: 1500,
+            binance_cancels_winning_side: false,
+            keep_within_cents: 0,
+            change_after_ms: 0,
+            marks_toxicity: false,
         }
     }
 }
@@ -96,10 +124,21 @@ pub trait Strategy: Send {
         None
     }
 
+    /// `quotes` with what the simulator knows beyond the books.
+    fn quotes_with(&self, view: &View, _signals: &Signals) -> Vec<Quote> {
+        self.quotes(view)
+    }
+
+    /// `take` with what the simulator knows beyond the books.
+    fn take_with(&self, view: &View, _signals: &Signals) -> Option<(Side, f64)> {
+        self.take(view)
+    }
+
     /// Called when the official result of a market is known.
     fn learn(&mut self, _bought: &[Bought], _winner: Side) {}
 }
 
+/// The standard strategies, run when none is chosen.
 pub fn all() -> Vec<Box<dyn Strategy>> {
     vec![
         Box::new(two_sided::TwoSided),
@@ -116,26 +155,4 @@ pub fn all() -> Vec<Box<dyn Strategy>> {
         Box::new(taker_exit::TakerExit),
         Box::new(learned_zones::LearnedZones::default()),
     ]
-}
-
-/// The strategies with these ids, or all of them when the list is empty.
-pub fn select(ids: &[String]) -> Result<Vec<Box<dyn Strategy>>, String> {
-    let mut available = all();
-    if ids.is_empty() {
-        return Ok(available);
-    }
-    let mut chosen = Vec::new();
-    for id in ids {
-        match available.iter().position(|s| s.about().id == id) {
-            Some(i) => chosen.push(available.remove(i)),
-            None => {
-                let known: Vec<_> = all().iter().map(|s| s.about().id).collect();
-                return Err(format!(
-                    "unknown or repeated strategy `{id}`, choose from: {}",
-                    known.join(", ")
-                ));
-            }
-        }
-    }
-    Ok(chosen)
 }
