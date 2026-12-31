@@ -3,42 +3,28 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import getpass
 import logging
 import math
+import os
 import re
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 
 from updown.engine import Order, PaperExchange
 from updown.market import Book, Market
-from updown.rules import ORDER_DELAY
+from updown.real.answers import Answer, Row, clean, token_of
+from updown.real.resting import Resting
+from updown.rules import CHAIN_DELAY, ORDER_DELAY
 
+log = logging.getLogger("updown.real")
 HOST = "https://clob.polymarket.com"
 CHAIN = 137
 MILLION = 1_000_000  # the exchange counts dollars and shares in millionths
-
-
-@dataclass(slots=True)
-class Answer:
-    """What became of an order. `unknown` means that it may have been executed."""
-
-    state: str  # "filled", "refused" or "unknown"
-    price: float = 0.0
-    shares: float = 0.0
-    order: str = ""
-    text: str = ""
-
-
-@dataclass(slots=True)
-class Row:
-    """One of our trades, as the exchange remembers it."""
-
-    order: str
-    side: str
-    action: str
-    price: float
-    shares: float
-    time: float
+NO_DOUBT = 0.001  # shares, the rounding accepted when the account is compared
+WALLET_KINDS = {"eoa": "0", "proxy": "1", "safe": "2", "deposit": "3"}  # as the maker names them
 
 
 @dataclass(frozen=True)
@@ -57,7 +43,8 @@ class Keys:
         """From the environment, or typed without being shown."""
         private = values.get("UPDOWN_PRIVATE_KEY") or ask("Private key (hidden): ")
         wallet = values.get("UPDOWN_WALLET") or ask("Address of the Polymarket wallet (hidden): ")
-        kind = values.get("UPDOWN_SIGNATURE", "3")
+        kind = values.get("UPDOWN_SIGNATURE", "3").strip().lower()
+        kind = WALLET_KINDS.get(kind, kind)
         private, wallet = private.strip(), wallet.strip()
         if not re.fullmatch(r"(0x)?[0-9a-fA-F]{64}", private):
             raise ValueError("The private key must be 64 hexadecimal characters")
@@ -68,14 +55,22 @@ class Keys:
         return cls(private, wallet, int(kind))
 
 
-def clean(problem: object) -> str:
-    """An error without any address or key in it."""
-    text = re.sub(r"(0x)?[0-9a-fA-F]{16,}", "...", str(problem))
-    return re.sub(r"[A-Za-z0-9_\-+/]{32,}=*", "...", text)[:200]
+def cents(amount: float) -> float:
+    """Rounded down to the cent."""
+    return math.floor(amount * 100 + 1e-6) / 100
 
 
-class Polymarket:
-    """The real exchange. Each order takes what it finds at once and never waits in the book."""
+def moved(pending: dict, up: float, down: float) -> bool:
+    """Whether the account shows that a split or a merge happened."""
+    pairs = pending["pairs"]
+    if pending["action"] == "split":
+        return min(up - pending["up"], down - pending["down"]) >= pairs - NO_DOUBT
+    return min(pending["up"] - up, pending["down"] - down) >= pairs - NO_DOUBT
+
+
+class Polymarket(Resting):
+    """The real exchange. The orders of `send` take what they find at once and never wait in
+    the book. Only `place`, from `Resting`, leaves one waiting."""
 
     def __init__(self, keys: Keys):
         try:
@@ -93,13 +88,21 @@ class Polymarket:
         )  # fmt: skip
         self._options: dict[str, object] = {}
         self._one = asyncio.Lock()  # the library is not made for several threads
+        self._keys, self._relayer = keys, None
 
     def __repr__(self) -> str:
         return "Polymarket()"
 
     async def _call(self, function, *args):
         async with self._one:
-            return await asyncio.to_thread(function, *args)
+            job = asyncio.ensure_future(asyncio.to_thread(function, *args))
+            try:
+                return await asyncio.shield(job)
+            except asyncio.CancelledError:
+                # The thread goes on. Nothing may be cancelled before it has sent its order.
+                await asyncio.wait([job])
+                job.exception()
+                raise
 
     async def connect(self) -> None:
         self._client.set_api_creds(await self._call(self._client.create_or_derive_api_key))
@@ -118,7 +121,7 @@ class Polymarket:
 
     async def shares(self, market: Market, side: str) -> float:
         params = self._sdk.BalanceAllowanceParams(
-            asset_type=self._sdk.AssetType.CONDITIONAL, token_id=_token(market, side)
+            asset_type=self._sdk.AssetType.CONDITIONAL, token_id=token_of(market, side)
         )
         found = await self._call(self._client.get_balance_allowance, params)
         return float(found["balance"]) / MILLION
@@ -134,7 +137,7 @@ class Polymarket:
             del self._options[token]
 
     async def send(self, order: Order, market: Market, book: Callable[[], Book]) -> Answer:
-        sdk, token, buying = self._sdk, _token(market, order.side), order.action == "buy"
+        sdk, token, buying = self._sdk, token_of(market, order.side), order.action == "buy"
         amount = order.dollars if buying else order.shares
         wanted = sdk.MarketOrderArgs(
             token_id=token,
@@ -160,6 +163,95 @@ class Polymarket:
     async def trades(self, market: Market) -> list[Row]:
         params = self._sdk.TradeParams(market=market.condition)
         return read_trades(await self._call(self._client.get_trades, params), market)
+
+    # Split and merge: through the relayer, and checked on the account.
+
+    def need_pairs(
+        self, values: dict[str, str] | None = None, ask: Callable[[str], str] = getpass.getpass
+    ) -> None:
+        """Get what is needed to split and merge, or say why it cannot be done."""
+        if self._relayer:
+            return
+        if self._keys.kind != 3:
+            raise ValueError(
+                "Splitting and merging only work with an account opened with an email "
+                "(UPDOWN_SIGNATURE 3)"
+            )
+        from updown.real.relayer import Relayer, RelayerKeys
+
+        found = RelayerKeys.read(dict(os.environ) if values is None else values, ask)
+        self._relayer = Relayer(self._keys.private, self._keys.wallet, found)
+
+    async def balances(self, market: Market) -> tuple[float, float]:
+        """The shares of Up and of Down, after asking the exchange to look again."""
+        for side in ("up", "down"):
+            kind = self._sdk.AssetType.CONDITIONAL
+            params = self._sdk.BalanceAllowanceParams(
+                asset_type=kind, token_id=token_of(market, side)
+            )
+            try:
+                await self._call(self._client.update_balance_allowance, params)
+            except Exception as problem:
+                log.warning("The account was not refreshed: %s", clean(problem))
+        return await self.shares(market, "up"), await self.shares(market, "down")
+
+    async def send_pairs(
+        self,
+        action: str,
+        market: Market,
+        pairs: float,
+        held: tuple[float, float] = (0.0, 0.0),
+        sending: Callable[[dict], None] | None = None,
+    ) -> Answer:
+        """Split or merge once. `sending` gets what `look_pairs` needs, before anything leaves.
+
+        `held` is what the caller bought: it may not be on the chain yet."""
+        if self._relayer is None:
+            return Answer("refused", text="Nothing was sent: there are no relayer keys")
+        try:
+            up, down = await self.balances(market)
+            risk = await self._call(self._client.get_neg_risk, market.up_token)
+        except Exception as problem:
+            text = f"Nothing was sent: the account could not be read. {clean(problem)}"
+            return Answer("refused", text=text)
+        if action == "merge":
+            pairs = cents(min(pairs, up, down))
+            if pairs < 0.01:
+                return Answer("refused", text="There are no pairs to merge")
+        else:
+            up, down = max(up, held[0]), max(down, held[1])
+        pending = {"action": action, "pairs": pairs, "up": up, "down": down}
+
+        def remember(found: dict) -> None:
+            pending.update(found)
+            if sending:
+                sending(dict(pending))
+
+        answer = await self._relayer.transfer(action, market.condition, pairs, risk, remember)
+        if answer.state == "filled":
+            kind = self._sdk.AssetType.COLLATERAL
+            params = self._sdk.BalanceAllowanceParams(asset_type=kind)
+            with contextlib.suppress(Exception):  # the next order needs the new balances
+                await self.balances(market)
+                await self._call(self._client.update_balance_allowance, params)
+        return answer
+
+    async def look_pairs(self, pending: dict, market: Market) -> Answer:
+        """What became of a split or a merge without an answer. `unknown`: not seen yet."""
+        number = pending.get("id") or ""
+        if number and self._relayer:
+            try:
+                state = await self._relayer.state(number)
+            except Exception:
+                state = "waiting"
+            if state == "done":
+                tx_hash = self._relayer.hashes.get(number, "")
+                return Answer("filled", 1.0, pending["pairs"], number, tx_hash=tx_hash)
+            if state == "refused":
+                return Answer("refused", order=number, text="The transaction failed")
+        if moved(pending, *await self.balances(market)):
+            return Answer("filled", 1.0, pending["pairs"], number)
+        return Answer("unknown", order=number)
 
 
 def read_answer(found: object, buying: bool) -> Answer:
@@ -195,10 +287,6 @@ def read_trades(found: list, market: Market) -> list[Row]:
     return rows
 
 
-def _token(market: Market, side: str) -> str:
-    return market.up_token if side == "up" else market.down_token
-
-
 def _round(price: float, buying: bool) -> float:
     """To the cent, never to a worse price than asked."""
     cents = math.floor(price * 100 + 1e-6) if buying else math.ceil(price * 100 - 1e-6)
@@ -208,17 +296,55 @@ def _round(price: float, buying: bool) -> float:
 class Rehearsal:
     """The same bot without the exchange: it fills the orders with the live book."""
 
-    def __init__(self, money: float, delay: float = ORDER_DELAY):
+    def __init__(self, money: float, delay: float = ORDER_DELAY, chain: float = CHAIN_DELAY):
         self._money, self._delay, self._number = money, delay, 0
+        self._chain = chain
         self._papers: dict[str, PaperExchange] = {}
         self._rows: dict[str, list[Row]] = {}
+        self._split: dict[str, float] = {}  # pairs made and not merged back
 
     async def money(self) -> tuple[float, bool]:
         return self._money, True
 
     async def shares(self, market: Market, side: str) -> float:
         rows = [r for r in self._rows.get(market.slug, []) if r.side == side]
-        return sum(r.shares if r.action == "buy" else -r.shares for r in rows)
+        traded = sum(r.shares if r.action == "buy" else -r.shares for r in rows)
+        return traded + self._split.get(market.slug, 0.0)
+
+    async def balances(self, market: Market) -> tuple[float, float]:
+        return await self.shares(market, "up"), await self.shares(market, "down")
+
+    def need_pairs(self) -> None:
+        pass  # nothing is sent, so no key is needed
+
+    async def send_pairs(
+        self,
+        action: str,
+        market: Market,
+        pairs: float,
+        held: tuple[float, float] = (0.0, 0.0),
+        sending: Callable[[dict], None] | None = None,
+    ) -> Answer:
+        up, down = await self.balances(market)
+        if action == "merge":
+            pairs = cents(min(pairs, up, down))
+            if pairs < 0.01:
+                return Answer("refused", text="There are no pairs to merge")
+        if sending:
+            until = time.time() + 600
+            sending({"action": action, "pairs": pairs, "up": up, "down": down, "until": until})
+        await asyncio.sleep(self._chain)
+        sign = 1 if action == "split" else -1
+        self._split[market.slug] = self._split.get(market.slug, 0.0) + sign * pairs
+        self._number += 1
+        return Answer("filled", 1.0, pairs, f"paper-{self._number}")
+
+    async def look_pairs(self, pending: dict, market: Market) -> Answer:
+        done = moved(pending, *await self.balances(market))
+        return Answer("filled" if done else "unknown", 1.0, pending["pairs"])
+
+    async def leftover(self, market: Market, bid: dict) -> list[Row]:
+        return []  # nothing was ever sent
 
     async def prepare(self, market: Market) -> None:
         pass

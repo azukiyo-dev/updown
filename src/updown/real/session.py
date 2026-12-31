@@ -4,18 +4,23 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
+import sys
 import time
+from collections import deque
 from collections.abc import Callable
 
 import aiohttp
 
-from updown import rules
+from updown import rules, watch
 from updown.board import Board
 from updown.desk import describe
 from updown.engine import SMALLEST_STAKE, Moment
+from updown.fair import Prices
 from updown.feeds import gamma
 from updown.live import Live
 from updown.market import Market
+from updown.real.detect import makes_pairs
 from updown.real.exchange import Polymarket, clean
 from updown.real.trader import RealTrader
 from updown.runs import Journal
@@ -40,7 +45,11 @@ async def check_region(session: aiohttp.ClientSession) -> None:
         raise ValueError("Polymarket does not accept orders from where you are")
 
 
-async def check_account(exchange: Polymarket, now: Callable[[], float] = time.time) -> float:
+async def check_account(
+    exchange: Polymarket,
+    now: Callable[[], float] = time.time,
+    smallest: float = SMALLEST_STAKE,
+) -> float:
     """Return the dollars of the wallet, or explain what is wrong."""
     try:
         await exchange.connect()
@@ -52,9 +61,23 @@ async def check_account(exchange: Polymarket, now: Callable[[], float] = time.ti
         raise ValueError(f"The clock of this computer is wrong by {gap:.0f} seconds")
     if not allowed:
         raise ValueError("Trade once on the site first: the wallet is not ready to trade")
-    if dollars < SMALLEST_STAKE:
+    if dollars < smallest:
         raise ValueError(f"There is only ${dollars:.2f} in the wallet")
     return dollars
+
+
+def at_a_terminal() -> bool:
+    """Whether a person can type. On Windows the empty input also calls itself a terminal,
+    and a question asked there waits for ever."""
+    if not sys.stdin.isatty():
+        return False
+    if os.name != "nt":
+        return True
+    import ctypes
+    import msvcrt
+
+    handle = ctypes.c_void_p(msvcrt.get_osfhandle(sys.stdin.fileno()))
+    return bool(ctypes.windll.kernel32.GetConsoleMode(handle, ctypes.byref(ctypes.c_uint32())))
 
 
 def confirm(ask: Callable[[str], str], lines: list[str]) -> None:
@@ -91,6 +114,8 @@ class Seat:
 
     def settle(self, market: Market) -> None:
         self.trader.settle(market, self.trader.clock())
+        if market.winner:
+            self.trader.strategy.finished(market)
 
 
 class Session:
@@ -98,47 +123,30 @@ class Session:
         self.trader, self.series, self.journal, self.real = trader, series, journal, real
         self.seat = Seat(trader, series)
         self.board = Board([series], self.seat)
+        if trader.strategy.all_coins():
+            self.board.prices |= {a: Prices() for a in rules.ASSETS if a != series[0]}
+        self.recent: deque[dict] = deque(maxlen=5000)
+        self._asked: dict[str, float] = {}  # when the order of a market was sent
         trader.on_event = self._write
 
     def _write(self, event: dict) -> None:
+        if event["kind"] == "order":
+            self._asked[event["market"]] = time.monotonic()
+        elif event["kind"] == "fill" and event["market"] in self._asked:
+            delay = time.monotonic() - self._asked.pop(event["market"])
+            event = event | {"delay": round(delay * 1000)}
+        self.recent.append(event)
         self.journal.event(**{**event, "time": round(event["time"] * 1000)})
-        words = [event["kind"], event.get("action"), event.get("side"), event.get("text")]
-        log.info("%s", " ".join(str(word) for word in words if word))
+        log.info("%s", watch.words(event))
 
     async def recover(self, session: aiohttp.ClientSession) -> None:
-        """Read again the markets where an earlier run bought something."""
-        trader, ledger = self.trader, self.trader.ledger
-        for slug, saved in list(ledger.markets.items()):
-            market = Market(
-                saved["asset"], saved["minutes"], saved["start"],
-                up_token=saved["up_token"], down_token=saved["down_token"],
-                condition=saved["condition"],
-            )  # fmt: skip
-            try:
-                rows = await trader.exchange.trades(market)
-            except Exception as problem:
-                raise ValueError(f"The account could not be read: {clean(problem)}") from None
-            trader.restore(market, rows)
-            hand = trader.hands[slug]
-            ledger.correct(slug, saved["spent"], hand.spent, max(0.0, -hand.money))
-            if trader.clock() > market.end:
-                market.winner = await gamma.result(session, market)
-                trader.settle(market, trader.clock())
-        trader.first_cash = trader.capital
+        """Read again the markets where an earlier run bought or split something."""
+        await recover(self.trader, session)
 
     def state(self, status: str = "running", reason: str = "") -> dict:
-        moment, now = self.seat.moment, self.trader.clock()
-        market, feeds = None, {}
-        if moment:
-            m, prices = moment.market, moment.prices
-            market = {
-                "slug": m.slug, "asset": m.asset, "minutes": m.minutes,
-                "start": m.start * 1000, "end": m.end * 1000,
-            }  # fmt: skip
-            feeds["book"] = round((now - moment.book.time) * 1000)
-            if prices.oracle:
-                feeds["oracle"] = round((now - max(prices.oracle)) * 1000)
-        strategy = describe(self.trader)
+        moment = self.seat.moment
+        seen = watch.live(self.trader, moment, self.trader.clock()) if moment else {}
+        strategy = describe(self.trader) | seen.get("strategy", {})
         strategy["id"] = self.trader.strategy.key
         strategy["curve"] = [[round(at * 1000), value] for at, value in strategy["curve"]]
         if status == "running" and self.trader.halted:
@@ -149,8 +157,8 @@ class Session:
             "reason": reason or None,
             "asset": self.series[0],
             "minutes": self.series[1],
-            "market": market,
-            "feeds": feeds,
+            "market": seen.get("market"),
+            "feeds": seen.get("feeds", {}),
             "limits": self.trader.ledger.used(),
             "strategies": [strategy],
         }
@@ -173,6 +181,9 @@ class Session:
     async def _watch(self, live: asyncio.Task) -> str:
         while True:
             self.journal.state(**self.state())
+            moment = self.seat.moment
+            if moment and self.trader.clock() < moment.market.end:
+                self.journal.point(**watch.point(moment))
             if self.journal.asked_to_stop():
                 return "Stopped from the page"
             if self.trader.halted and not self.trader.busy:
@@ -183,15 +194,53 @@ class Session:
                 return "The live data stopped"
 
     async def _last_answers(self) -> None:
+        self.trader.stopping = True  # nothing more is sent, only the answers are awaited
         asking = [task for task in self.trader.asking.values() if not task.done()]
-        if asking:
-            await asyncio.wait(asking, timeout=LAST_ANSWER)
+        if not asking:
+            return
+        _, late = await asyncio.wait(asking, timeout=LAST_ANSWER)
+        if late:
+            text = "Stopped before every answer came. Start again to look for them."
+            log.warning(text)
+            self.journal.event(kind="note", time=round(self.trader.clock() * 1000), text=text)
+
+
+async def recover(trader: RealTrader, session: aiohttp.ClientSession) -> None:
+    """Take back the open markets of the ledger, from what the account says."""
+    ledger = trader.ledger
+    for slug, saved in list(ledger.markets.items()):
+        market = Market(
+            saved["asset"], saved["minutes"], saved["start"],
+            up_token=saved["up_token"], down_token=saved["down_token"],
+            condition=saved["condition"],
+        )  # fmt: skip
+        try:
+            rows = await trader.exchange.trades(market)
+        except Exception as problem:
+            raise ValueError(f"The account could not be read: {clean(problem)}") from None
+        if bid := saved.get("bid"):  # it may still wait: cancel it, then count what it bought
+            bought = await trader.exchange.leftover(market, bid)
+            orders = {row.order for row in bought}
+            rows = [row for row in rows if row.order not in orders] + bought
+        trader.restore(market, rows, saved.get("pairs", []))
+        hand = trader.hands[slug]
+        pending = saved.get("pending")
+        unsure = pending["pairs"] if pending and pending["action"] == "split" else 0.0
+        spent = hand.spent + hand.pairs + unsure
+        ledger.correct(slug, saved["spent"], spent, max(0.0, -hand.money) + unsure)
+        if pending:
+            trader.resume(market, pending)
+        if trader.clock() > market.end:
+            market.winner = await gamma.result(session, market)
+            trader.settle(market, trader.clock())
+    trader.first_cash = trader.capital
 
 
 def summary(trader: RealTrader, series: tuple[str, int], dollars: float) -> list[str]:
     strategy, most = trader.strategy, trader.ledger.limits
     changed = ", ".join(f"{k} {v:g}" for k, v in strategy.values.items())
     name = strategy.name + (f" ({strategy.preset})" if strategy.preset else "")
+    pairs = ["Pairs      it splits and merges through the relayer of Polymarket"]
     return [
         f"Strategy   {name} on {rules.ASSETS[series[0]]}, {series[1]} minutes",
         f"Settings   {changed}",
@@ -199,4 +248,5 @@ def summary(trader: RealTrader, series: tuple[str, int], dollars: float) -> list
         f"Limits     ${most.order:g} per order, ${most.market:g} per market, "
         f"${most.day:g} per day, ${most.loss:g} lost per day",
         f"Today      ${trader.ledger.spent:.2f} spent, ${trader.ledger.lost:.2f} lost",
+        *(pairs if makes_pairs(strategy) else []),
     ]

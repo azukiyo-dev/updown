@@ -158,3 +158,60 @@ def test_a_market_that_ended_while_the_bot_was_off_is_counted(tmp_path, monkeypa
     assert trader.ledger.markets == {}
     assert trader.ledger.lost == pytest.approx(4.056)
     assert trader.ledger.spent == pytest.approx(4)
+
+
+def test_a_restart_counts_the_splits_the_merges_and_a_bid_left_waiting(tmp_path, monkeypatch):
+    async def result(session, market):
+        return "up"
+
+    class Account(Rehearsal):
+        async def leftover(self, market, bid):
+            assert bid["id"] == "0xbid"
+            return [Row("0xbid", "up", "buy", 0.99, 3.0, START + 299, 0.0)]
+
+    monkeypatch.setattr(real.gamma, "result", result)
+    now = START + 100
+    market = real.Market("btc", 5, START, up_token="1", down_token="2", condition="c")
+    session = build(tmp_path, lambda: now)
+    ledger = session.trader.ledger
+    ledger.reserve(market.slug, 5, describe(market))
+    ledger.correct(market.slug, 5, 5, 0, did=[START + 10, "split", 5])
+    ledger.correct(market.slug, 0, 0, 0, did=[START + 20, "merge", 5])
+    ledger.mark(market.slug, {}, bid={"id": "0xbid", "side": "up", "price": 0.99, "shares": 3})
+
+    trader = RealTrader(make("fair-price"), 100.0, Account(100.0), ledger, clock=lambda: now)
+    session = real.Session(trader, ("btc", 5), Journal(tmp_path / "runs", "live"), real=False)
+    asyncio.run(session.recover(None))
+    hand = trader.hands[market.slug]
+    assert hand.shares == {"up": 3, "down": 0}
+    assert ledger.markets[market.slug]["spent"] == pytest.approx(5 + 2.97)
+    assert ledger.markets[market.slug]["risk"] == pytest.approx(2.97)
+
+
+def test_a_restart_looks_up_a_split_without_answer(tmp_path, monkeypatch):
+    now = START + 100
+    market = real.Market("btc", 5, START, up_token="1", down_token="2", condition="c")
+    session = build(tmp_path, lambda: now)
+    trader = session.trader
+    trader.ledger.reserve(market.slug, 5, describe(market))
+    pending = {"action": "split", "pairs": 5.0, "up": 0.0, "down": 0.0, "until": START + 600}
+    trader.ledger.mark(market.slug, {}, pending=pending)
+    trader.exchange._split[market.slug] = 5.0  # it did arrive
+
+    async def job():
+        await session.recover(None)
+        assert trader.ledger.markets[market.slug]["risk"] == 5  # still counted meanwhile
+        await asyncio.gather(*trader.asking.values())
+
+    asyncio.run(job())
+    assert trader.hands[market.slug].shares == {"up": 5, "down": 5}
+    assert "pending" not in trader.ledger.markets[market.slug]
+    assert trader.ledger.markets[market.slug]["spent"] == 5
+    assert trader.cash == 95
+
+
+def test_the_summary_says_when_a_strategy_splits(tmp_path):
+    trader = build(tmp_path).trader
+    assert not any("relayer" in line for line in real.summary(trader, ("btc", 5), 10))
+    trader.strategy.makes_pairs = True
+    assert any("relayer" in line for line in real.summary(trader, ("btc", 5), 10))

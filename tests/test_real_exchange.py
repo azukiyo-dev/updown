@@ -149,3 +149,9 @@ def test_a_refused_order_and_a_lost_one(site):
     assert asyncio.run(job(400)).state == "refused"
     assert asyncio.run(job(503)).state == "unknown"
     assert asyncio.run(job(None)).state == "unknown"
+
+
+@pytest.mark.parametrize("word, kind", [("eoa", 0), ("proxy", 1), ("safe", 2), ("Deposit", 3)])
+def test_the_kind_of_wallet_can_be_written_like_for_the_maker(word, kind):
+    values = {"UPDOWN_PRIVATE_KEY": SECRET, "UPDOWN_WALLET": WALLET, "UPDOWN_SIGNATURE": word}
+    assert Keys.read(values, None).kind == kind

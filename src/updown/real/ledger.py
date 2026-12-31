@@ -82,13 +82,32 @@ class Ledger:
         self.spent += dollars
         self.save()
 
-    def correct(self, slug: str, reserved: float, spent: float, risk: float) -> None:
-        """The exchange answered: replace what was reserved by what was really paid."""
+    def correct(
+        self,
+        slug: str,
+        reserved: float,
+        spent: float,
+        risk: float,
+        forget: str = "",
+        did: list | None = None,
+    ) -> None:
+        """The exchange answered: replace what was reserved by what was really paid.
+
+        `forget` drops what was noted while waiting, `did` adds a split or a merge that
+        happened. All of it is written at once."""
         self._turn()
         market = self.markets[slug]
         market["spent"] += spent - reserved
         market["risk"] = risk
         self.spent = max(0.0, self.spent + spent - reserved)
+        market.pop(forget, None)
+        if did:
+            market.setdefault("pairs", []).append(did)
+        self.save()
+
+    def mark(self, slug: str, about: dict, **notes) -> None:
+        """Keep what a later start needs to know about an open market."""
+        self.markets.setdefault(slug, {**about, "spent": 0.0, "risk": 0.0}).update(notes)
         self.save()
 
     def close(self, slug: str, profit: float) -> None:

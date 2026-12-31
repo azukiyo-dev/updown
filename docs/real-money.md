@@ -10,6 +10,12 @@ updown trade "fair-price:Five orders" --market btc-5 --max-order 5 --max-market 
 Start there, and leave it running for a few days. Its lane is on the Bots page of
 `updown run`, in another terminal, with its limits and a button to stop it.
 
+The terminal shows a live screen: the money, the limits, the delays, the open market with its
+two books, what the strategy waits for, and the last events. Add `--plain` to get one line
+per event instead. On the Bots page, **Follow in detail** shows how well the orders were
+executed, the chance the bot announced against what happened, and the profit by day and by
+hour.
+
 ## The limits
 
 All four are required, on paper too.
@@ -68,13 +74,48 @@ option skips this question, and it cannot be started without a terminal.
   buys nothing else in that market.
 - **The book or the oracle goes silent.** The bot decides nothing until they are back.
 - **The bot stops, or the computer turns off.** The shares stay in your account.
-  If your side wins and the money does not arrive by itself, redeem them on the site. The bot never leaves an order waiting in
-  the book. At the next start, it reads your account to find what it held.
+  If your side wins and the money does not arrive by itself, redeem them on the site. `updown
+  trade` never leaves an order waiting in the book. At the next start, it reads your account
+  to find what it held.
 - **You want to stop.** Ctrl+C, or the button on the Bots page. It does not sell what it
   holds: sell it on the site if you do not want to wait for the end of the market.
 
 Do not trade the same markets by hand with the same wallet: the bot would take your trades
 for its own.
+
+## Split and merge
+
+A split turns $1 into one Up and one Down. A merge turns them back. It goes through the
+relayer of Polymarket, without gas, and needs an account opened with an email
+(`UPDOWN_SIGNATURE` 3). Set `UPDOWN_RELAYER_KEY` and `UPDOWN_RELAYER_ADDRESS`, or type them
+when asked. A split counts in your limits like a purchase. If no answer comes, the bot looks
+at your account and never sends it twice.
+
+By hand:
+
+```
+updown split btc-5 10
+updown merge btc-5 10
+```
+
+They only say what they would do. Add `--real` to send. The first time, try with $1.
+
+For another program: `updown permit --max 100` lets it split up to $100 for 12 hours without
+asking again. It gives a token to put in `UPDOWN_PERMIT`.
+
+## The closing bid
+
+Just before the end, when the average is known, `updown closing` leaves one purchase waiting
+on the side that has won, at 0.991 to 0.994. Each share it gets is worth $1. Nobody knows how
+many it will get.
+
+```
+updown closing --market btc-5 --max-order 100 --max-market 100 --max-day 500 --max-loss 100
+```
+
+This is on paper. Add `--real` for real orders. The bid is cancelled 95 seconds after the
+end, and when you stop the bot. If it cannot be cancelled, the bot says so: cancel it on the
+site. `closing --real` and `trade --real` cannot run together.
 
 ## The two bots in Rust
 
@@ -87,4 +128,7 @@ A few things are different:
 - An order over a limit is refused instead of being made smaller.
 - The maker leaves orders waiting in the book. It cancels them when it stops, and Polymarket
   does it too if the program disappears.
+- Four strategies of the maker split or merge with your money, through `updown split` and
+  `updown merge`. It asks you for a permit when it starts. See
+  [Split and merge with real money](../rust/README.md#split-and-merge-with-real-money).
 - Each program counts only what it spends itself. Give each bot its own wallet.

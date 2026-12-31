@@ -12,7 +12,7 @@ requires-python = ">=3.10"
 dependencies = ["aiohttp>=3.9", "websockets>=13"]
 
 [project.optional-dependencies]
-real = ["py-clob-client-v2>=1.0.2"]
+real = ["py-clob-client-v2>=1.0.2", "eth-account>=0.13", "eth-abi>=5", "eth-utils>=4.1.1"]
 dev = ["pytest>=8", "ruff>=0.6"]
 
 [project.scripts]
